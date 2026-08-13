@@ -2,7 +2,9 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { logout } from "@/app/actions/auth";
+import { RunScriptButton } from "@/app/components/run-script-button";
 import { getCurrentUser } from "@/lib/dal";
+import { SCRIPTS } from "@/lib/scripts";
 
 export const metadata: Metadata = { title: "Dashboard" };
 
@@ -37,9 +39,26 @@ export default async function DashboardPage() {
         <Row label="User ID" value={user.id} mono />
       </dl>
 
+      <section className="mt-10 border-t border-black/10 pt-8 dark:border-white/15">
+        <h2 className="text-sm font-medium">Scripts</h2>
+
+        <div className="mt-4 space-y-6">
+          {/* Iterating the registry keeps this page in step with lib/scripts.ts:
+              adding an entry there is all it takes to get a working button. */}
+          {Object.entries(SCRIPTS).map(([id, script]) => (
+            <RunScriptButton
+              key={id}
+              id={id}
+              label={script.label}
+              description={script.description}
+            />
+          ))}
+        </div>
+      </section>
+
       <Link
         href="/forgot-password"
-        className="mt-6 self-start text-sm text-foreground/60 underline underline-offset-4 hover:no-underline"
+        className="mt-10 self-start text-sm text-foreground/60 underline underline-offset-4 hover:no-underline"
       >
         Change password
       </Link>
