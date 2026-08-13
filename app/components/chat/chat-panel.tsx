@@ -1,0 +1,130 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+
+import { TurnView } from "@/app/components/chat/turn-view";
+import { useChatStream } from "@/app/components/chat/use-chat-stream";
+
+/**
+ * The chat surface. Composition and input only — everything about the stream
+ * lives in `useChatStream`, and everything about rendering a turn lives in
+ * `TurnView`.
+ *
+ * `handleSubmit` calls `send` directly. It is not wrapped in `startTransition`
+ * and must not be: see the hook's header for why a transition would defer every
+ * token to the end of the turn.
+ */
+export function ChatPanel() {
+  const { exchanges, isStreaming, error, send, stop, reset } = useChatStream();
+  const [draft, setDraft] = useState("");
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pinnedRef = useRef(true);
+
+  // Autoscroll, but only while the user is already at the bottom. Yanking the
+  // viewport back down while someone is reading earlier output is worse than
+  // not following at all.
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (element && pinnedRef.current) element.scrollTop = element.scrollHeight;
+  }, [exchanges]);
+
+  function handleScroll() {
+    const element = scrollRef.current;
+    if (!element) return;
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
+    pinnedRef.current = distance < 80;
+  }
+
+  function handleSubmit() {
+    if (!draft.trim() || isStreaming) return;
+    pinnedRef.current = true;
+    void send(draft);
+    setDraft("");
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="min-h-0 flex-1 space-y-8 overflow-y-auto pb-6"
+      >
+        {exchanges.length === 0 && (
+          <p className="text-sm text-foreground/50">
+            Messages run the Claude CLI on this server with full tool access, in{" "}
+            <code className="font-mono text-xs">~/agent-workspace</code>.
+          </p>
+        )}
+
+        {exchanges.map((exchange) => (
+          <div key={exchange.id} className="space-y-3">
+            <p className="rounded-md bg-black/[0.04] px-3 py-2 text-sm whitespace-pre-wrap dark:bg-white/[0.06]">
+              {exchange.prompt}
+            </p>
+            <TurnView turn={exchange.turn} />
+          </div>
+        ))}
+      </div>
+
+      {error && (
+        <p className="mb-3 rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-sm text-red-600 dark:text-red-400">
+          {error}
+        </p>
+      )}
+
+      <div className="flex items-end gap-2 border-t border-black/10 pt-4 dark:border-white/15">
+        <textarea
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            // Enter sends, Shift+Enter breaks the line. Prompts here are often
+            // pasted multi-line text, so the shift path matters.
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              handleSubmit();
+            }
+          }}
+          rows={3}
+          placeholder="Ask the agent to do something…"
+          className="min-h-[4.5rem] flex-1 resize-y rounded-md border border-black/15 bg-transparent px-3 py-2 text-sm outline-none placeholder:text-foreground/40 focus:border-foreground/40 dark:border-white/20"
+        />
+
+        {isStreaming ? (
+          // Replaces Send from the moment the request goes out, not from the
+          // first token — the CLI takes about a second to boot, and a turn that
+          // cannot be cancelled during that second is a turn that feels stuck.
+          <button
+            type="button"
+            onClick={stop}
+            className="rounded-md border border-black/15 px-4 py-2 text-sm font-medium transition-colors hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5"
+          >
+            Stop
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={handleSubmit}
+            disabled={!draft.trim()}
+            className="rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            Send
+          </button>
+        )}
+      </div>
+
+      <div className="mt-3 flex items-center justify-between text-xs text-foreground/40">
+        <span>Enter to send · Shift+Enter for a new line</span>
+        {exchanges.length > 0 && !isStreaming && (
+          <button
+            type="button"
+            onClick={reset}
+            className="underline underline-offset-4 hover:no-underline"
+          >
+            New conversation
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -56,6 +56,20 @@ export default async function DashboardPage() {
         </div>
       </section>
 
+      <section className="mt-10 border-t border-black/10 pt-8 dark:border-white/15">
+        <h2 className="text-sm font-medium">Agent</h2>
+        <p className="mt-2 text-sm text-foreground/60">
+          Chat with the Claude CLI running on this server. Restricted to
+          allowlisted accounts.
+        </p>
+        <Link
+          href="/dashboard/chat"
+          className="mt-4 inline-block rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
+        >
+          Open agent chat
+        </Link>
+      </section>
+
       <Link
         href="/forgot-password"
         className="mt-10 self-start text-sm text-foreground/60 underline underline-offset-4 hover:no-underline"
