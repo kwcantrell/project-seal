@@ -1,7 +1,7 @@
 import * as z from "zod";
 
-import { BRIDGE_TOKEN, BRIDGE_URL, isAgentAllowed } from "@/lib/claude/config";
-import { getOptionalUser } from "@/lib/dal";
+import { BRIDGE_TOKEN, BRIDGE_URL } from "@/lib/claude/config";
+import { guard } from "@/lib/claude/route-guard";
 
 /**
  * Signing the sandbox in to an Anthropic account, from the browser.
@@ -119,50 +119,4 @@ export async function POST(request: Request): Promise<Response> {
       { status: 502 },
     );
   }
-}
-
-/**
- * The shared gate. Returns a response when the request must be refused, or null
- * when it may proceed.
- *
- * `getOptionalUser`, never `verifySession` — the latter redirects, which in a
- * route handler becomes a 307 to an HTML page that `fetch` would follow and
- * hand to `response.json()` as a parse error instead of "you are signed out".
- */
-async function guard(request?: Request): Promise<Response | null> {
-  const user = await getOptionalUser();
-  if (!user) return Response.json({ error: "Not signed in." }, { status: 401 });
-
-  if (!isAgentAllowed(user.id)) {
-    return Response.json(
-      { error: "This account is not allowed to use the agent." },
-      { status: 403 },
-    );
-  }
-
-  if (request) {
-    const contentType = request.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().startsWith("application/json")) {
-      return Response.json({ error: "Expected application/json." }, { status: 403 });
-    }
-
-    const origin = request.headers.get("origin");
-    if (origin !== null) {
-      const host = request.headers.get("host");
-      let originHost: string | null = null;
-      try {
-        originHost = new URL(origin).host;
-      } catch {
-        return Response.json({ error: "Invalid Origin header." }, { status: 403 });
-      }
-      if (!host || originHost !== host) {
-        return Response.json(
-          { error: "Cross-origin request rejected." },
-          { status: 403 },
-        );
-      }
-    }
-  }
-
-  return null;
 }

@@ -182,6 +182,62 @@ the key can have it and call PostgREST directly. Scope the credential itself —
 a role with SELECT on exactly the intended tables — and treat the allowlist as
 ergonomics rather than as a boundary.
 
+## Design mode
+
+`npm run design:up` starts the same container in a second posture, for
+`/dashboard/design`: layered as `compose.yml` + `compose.browser.yml` +
+`compose.design.yml` (browser mode is required — the point is watching
+Claude's Chrome drive the app).
+
+What changes, and the reasoning:
+
+- **No project-seal code in the container.** This repo's `/workspace` mount and
+  its env masks live in `compose.repo.yml`, which chat mode layers and design
+  mode does not. In design mode `/workspace` holds exactly one thing: the
+  `seal-claude-design-app` volume at `/workspace/app`.
+- **The repo is cloned, not mounted.** The bridge's `POST /repo/clone` (driven
+  from the design page) clones an https URL into the volume, which the agent —
+  whose cwd moves to `/workspace/app` — can write without any host-uid
+  gymnastics. Work leaves via `git push` (with `DESIGN_GIT_TOKEN` wired as a
+  credential helper that reads the environment) or `docker cp`. Removing the
+  volume discards unpushed work, which is why it has an explicit name.
+- **The dev server is bridge-managed.** `POST /dev/start` installs dependencies
+  when needed and runs `npm run dev` with `PORT=4872 HOSTNAME=0.0.0.0`; state,
+  exit codes and a shared log buffer come back over `GET /dev/status` and
+  `GET /dev/logs`. The published port `127.0.0.1:4873` is an L4 splice inside
+  the bridge, so a dev server that ignores `HOSTNAME` and binds loopback is
+  still reachable (published ports are DNATed to eth0 — container-loopback
+  listeners cannot answer them directly).
+- **The agent-browser dashboard is proxied, never published.** The bundled
+  dashboard (`agent-browser dashboard start`, port 4848 in-container) streams
+  the live viewport of the session Claude drives — and also exposes an
+  unauthenticated `/api/exec`. `127.0.0.1:4849` is therefore an L7 proxy in
+  the bridge that forwards everything, WebSockets included, except paths
+  reaching `/api/exec`, which get a 403 before any bytes reach the dashboard.
+
+Design-mode honest limits, on top of the standing ones below:
+
+- **Port 4849 is tokenless.** The exec filter holds, but any local process can
+  still *watch and drive* Claude's browser session through the dashboard UI.
+  That is weaker than the bridge's token posture, accepted for a single-user
+  host. The upgrade path if this ever serves more than one person: the bridge
+  mints a short-lived HMAC the design page passes as a query param, the proxy
+  swaps it for a cookie, and everything without the cookie is refused.
+- **The cloned repo is fully agent-visible and agent-writable**, its `.env*`
+  files included — the agent has to run its dev server. Do not point this at a
+  repo whose secrets you would not hand to the agent. The boot-time env check
+  deliberately scans only `/workspace` top-level for the same reason
+  (see the comment in `entrypoint.sh`).
+- **`DESIGN_GIT_TOKEN` is agent-readable by design** — the agent is the one
+  pushing. Scope the PAT to the repos being designed on, never a broad account
+  token.
+- **Clones must come from public hosts.** The egress filter drops new
+  connections to private ranges, so a git host on the LAN is unreachable.
+- **Mode switches break `--resume`.** CLI transcripts are cwd-scoped, so
+  conversations started in `/work` (chat mode) cannot resume from
+  `/workspace/app`, and conversations survive repo *switches* while
+  remembering the old repo. Start new conversations after switching either.
+
 ## Tests
 
 ```bash

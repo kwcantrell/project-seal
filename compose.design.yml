@@ -1,0 +1,87 @@
+# Design mode: the dashboard as a design surface (/dashboard/design).
+#
+# Layer over compose.yml AND compose.browser.yml — design mode drives the app
+# with Claude's own Chrome, so it inherits the browser posture (seccomp trade,
+# ENABLE_BROWSER_MCP). `npm run design:up` composes exactly this:
+#
+#     docker compose -f compose.yml -f compose.browser.yml -f compose.design.yml up -d sandbox
+#
+# What changes relative to chat mode, and why:
+#
+#   - compose.repo.yml is NOT layered, so NO project-seal code is in the
+#     container. /workspace is an empty directory on the container's rootfs
+#     holding only the design-app volume below. The CLI's cwd moves there.
+#
+#   - The design repo is CLONED into a named volume, not bind-mounted from the
+#     host. That is what makes it writable by the agent (uid 1001) without any
+#     host-uid gymnastics, and it means the agent's edits never touch host
+#     files. Work leaves the volume by `git push` (see DESIGN_GIT_TOKEN) or
+#     `docker cp seal-claude:/workspace/app <dest>`.
+#
+#   - The cloned repo — including any .env* files it carries or the agent
+#     creates — is FULLY agent-visible and agent-writable. That is the point:
+#     the agent has to run the repo's dev server. Do not clone anything whose
+#     secrets you would not hand to the agent. (entrypoint.sh's boot-time env
+#     check scans only $BRIDGE_REPO_DIR = /workspace top-level, deliberately
+#     not recursing into the clone.)
+#
+#   - DESIGN_GIT_TOKEN is deliberately agent-readable (the agent and bridge
+#     share a uid; the agent needs it to push). Use a fine-grained PAT scoped
+#     to the repos you design on — never a broad account token.
+#
+#   - The egress filter still blocks private ranges, so clones must come from
+#     public hosts (github.com etc.); a git host on your LAN will not resolve.
+services:
+  sandbox:
+    environment:
+      # Turns on the /repo/* and /dev/* bridge endpoints, the dev-server
+      # forwarder (4873), and the agent-browser dashboard proxy (4849).
+      ENABLE_DESIGN: "1"
+
+      # The CLI opens in the cloned repo. BRIDGE_REPO_DIR stays /workspace (the
+      # empty parent): `--add-dir /workspace` covers the clone, and pointing
+      # the boot-time env check at the clone itself would refuse to start
+      # whenever the cloned repo legitimately carries a .env file.
+      BRIDGE_WORK_DIR: /workspace/app
+
+      # The dev server is told PORT=4872 (plus HOSTNAME/HOST=0.0.0.0). The
+      # bridge's own L4 forwarder on 4873 is what gets published — a dev server
+      # that ignores HOSTNAME and binds loopback is still reachable through it,
+      # because the forwarder connects over container-local loopback.
+      DEV_APP_PORT: "4872"
+      DEV_PROXY_PORT: "4873"
+
+      # agent-browser's bundled observability dashboard (live viewport of the
+      # Claude-driven Chrome session). It binds container-loopback and exposes
+      # an unauthenticated /api/exec, so it is NEVER published directly: the
+      # bridge fronts it with an L7 proxy on 4849 that 403s /api/exec*.
+      AGENT_BROWSER_DASHBOARD_PORT: "4848"
+      DASHBOARD_PROXY_PORT: "4849"
+
+      # Optional fine-grained PAT for https clones of private repos and for
+      # pushing the agent's branches. Wired as a git credential helper that
+      # reads the environment — the token is never written to disk.
+      DESIGN_GIT_TOKEN: ${DESIGN_GIT_TOKEN:-}
+
+      # Commit identity for the agent's commits.
+      DESIGN_GIT_NAME: ${DESIGN_GIT_NAME:-Seal Design Agent}
+      DESIGN_GIT_EMAIL: ${DESIGN_GIT_EMAIL:-seal-agent@localhost}
+
+    # Loopback only, same reasoning as the bridge's 4871: these are
+    # unauthenticated once on the host, and the host binding is the guard.
+    ports:
+      - "127.0.0.1:4873:4873"
+      - "127.0.0.1:4849:4849"
+
+    volumes:
+      # The cloned design repo. Explicitly named so `docker volume rm
+      # seal-claude-design-app` is an obvious deliberate act — it discards the
+      # working copy, including anything not yet pushed.
+      #
+      # (dev-runner.mjs — the runtime behind all of this — is shadow-mounted
+      # in compose.yml, not here: bridge.mjs imports it in every mode.)
+      - design-app:/workspace/app
+
+volumes:
+  design-app:
+    name: seal-claude-design-app

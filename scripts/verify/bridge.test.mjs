@@ -252,6 +252,38 @@ describe("a real turn", () => {
   });
 });
 
+describe("#10 design endpoints refuse anonymous callers", () => {
+  // These hold in BOTH modes: the token check runs before the design routes
+  // are even consulted, so chat mode answers 401 too — which is itself the
+  // property under test (no new route weakened the front door).
+  for (const path of ["/repo/status", "/dev/status", "/dev/logs"]) {
+    it(`refuses ${path} without a token`, async () => {
+      const { status } = await request(path);
+      assert.equal(status, 401);
+    });
+  }
+
+  it("refuses /repo/clone without a token", async () => {
+    const { status } = await request("/repo/clone", {
+      method: "POST",
+      body: JSON.stringify({ url: "https://example.com/repo.git" }),
+    });
+    assert.equal(status, 401);
+  });
+
+  it("rejects non-https clone URLs (design mode only)", async () => {
+    // In chat mode the design routes do not exist at all — 404 is the
+    // correct answer there and asserting it keeps the absence deliberate.
+    const { status, json } = await request("/repo/clone", {
+      method: "POST",
+      token: TOKEN,
+      body: JSON.stringify({ url: "file:///etc" }),
+    });
+    if (status === 404) return; // chat mode: no design runtime, as designed
+    assert.equal(status, 400, JSON.stringify(json));
+  });
+});
+
 describe("#8 /health does not do work for anonymous callers", () => {
   it("says only that it is alive when unauthenticated", async () => {
     const { status, json } = await request("/health");

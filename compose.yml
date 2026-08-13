@@ -109,60 +109,28 @@ services:
       # --resume now survives a Next restart.
       - agent-home:/home/agent
 
-      # Scratch. The CLI's cwd, and the only writable place it needs.
+      # Scratch. The CLI's cwd in chat mode, and always writable.
       - agent-work:/work
 
-      # This repo, READ-ONLY — enforced by the mount, so it holds regardless of
-      # host file permissions.
-      - .:/workspace:ro
-
-      # …and then the secrets masked back out, which is NOT redundant.
-      #
-      # Read-only stops writes, not reads. The whole reason the agent moved into
-      # a container is that on the host it was asked to read .env.local and
-      # quoted the Supabase URL back — and .env.local is gitignored but very
-      # much present on disk, so mounting the repo hands it straight back.
-      # Verified: without this line, `grep -c . /workspace/.env.local` inside
-      # the container returns 16.
-      #
-      # /dev/null over a file path masks it: the agent sees an empty file rather
-      # than a missing one, which is also a clearer signal than a confusing
-      # ENOENT.
-      #
-      # `.env.example` is masked alongside `.env.local`: it is committed and
-      # harmless, but "no .env* content reaches the agent" is a far easier
-      # invariant to keep true than one carrying exceptions.
-      #
-      # Only files that ALREADY EXIST can be listed here. Masking a path that
-      # does not exist fails the container at startup — Docker has to create the
-      # mountpoint inside /workspace, and /workspace is read-only:
-      #
-      #   error mounting "/dev/null" to rootfs at "/workspace/.env.production.local":
-      #   make mountpoint: read-only file system
-      #
-      # So this list cannot be kept ahead of .gitignore's `.env*` wildcard, and
-      # pretending otherwise is how it silently drifts. entrypoint.sh closes the
-      # gap from the other side: it refuses to start when any non-empty `.env*`
-      # survives this list, naming the file and the line to add.
-      - /dev/null:/workspace/.env.local:ro
-      - /dev/null:/workspace/.env.example:ro
-
-      # And .next masked too, for the same reason and a less obvious one: Next
-      # inlines every NEXT_PUBLIC_ value into the build output, and turbopack's
-      # cache was found to contain CLAUDE_BRIDGE_TOKEN — a server-only secret,
-      # sitting in a gitignored directory inside the mount. Verified: before
-      # this line, grepping the token's value across /workspace hit
-      # .next/cache/turbopack/*.sst.
-      #
-      # An empty read-only directory rather than a tmpfs, so ":ro means ro"
-      # stays true for the whole of /workspace with no writable island in it.
-      - ./docker/empty:/workspace/.next:ro
+      # This repo's own read-only mount at /workspace — and the /dev/null masks
+      # that keep its .env* files out of the agent's reach — live in
+      # compose.repo.yml, which chat mode layers on top of this file. Design
+      # mode (compose.design.yml) deliberately does NOT: there the container
+      # holds no project-seal code, only the cloned design repo in a volume at
+      # /workspace/app. Compose can replace a volume by target but never remove
+      # one, hence the split.
 
       # The bridge and its MCP servers, read-only. They are COPYd into the
       # image too, so it runs standalone; these mounts shadow that copy so an
       # edit takes effect on restart instead of on rebuild. Remove them and the
       # image's own copy is what runs.
       - ./docker/bridge.mjs:/usr/local/lib/bridge.mjs:ro
+      # Imported by bridge.mjs at module load in every mode (the design
+      # runtime it exports is only INSTANTIATED under ENABLE_DESIGN=1), so it
+      # is mounted here rather than in compose.design.yml — a chat-mode
+      # container running an image built before the file existed must still
+      # find it.
+      - ./docker/dev-runner.mjs:/usr/local/lib/dev-runner.mjs:ro
       - ./docker/mcp:/usr/local/lib/mcp:ro
 
     healthcheck:

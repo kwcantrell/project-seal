@@ -102,7 +102,20 @@ describe("#5 egress filter", () => {
 });
 
 describe("#6 seccomp", () => {
-  it("runs confined by default", () => {
+  // `seccomp=unconfined` is the deliberate browser-mode trade (see
+  // compose.browser.yml), so the "confined" assertion only holds when the
+  // running container was started WITHOUT that overlay. Detected from the
+  // container itself rather than from local env, because the container's
+  // posture is what is under test.
+  const browserMode = (() => {
+    try {
+      return inContainer("printenv ENABLE_BROWSER_MCP || true").trim() === "1";
+    } catch {
+      return false;
+    }
+  })();
+
+  it("runs confined by default", { skip: browserMode }, () => {
     // `seccomp=unconfined` buys Chrome its own namespace sandbox, which is only
     // a trade worth making when Chrome is actually running. It is off by
     // default, so the default container should keep Docker's filter.
@@ -115,9 +128,9 @@ describe("#6 seccomp", () => {
 
 describe("#7 the repo mount exposes no secrets", () => {
   it("shows no non-empty .env file of any name", () => {
-    // The masks are enumerated per filename in compose.yml, while .gitignore
-    // ignores the whole `.env*` family — so this is the assertion that the two
-    // have not drifted apart.
+    // The masks are enumerated per filename in compose.repo.yml, while
+    // .gitignore ignores the whole `.env*` family — so this is the assertion
+    // that the two have not drifted apart.
     const offenders = inContainer(
       "for f in /workspace/.env*; do [ -s \"$f\" ] && echo \"$f\"; done 2>/dev/null || true",
     ).trim();
@@ -131,5 +144,70 @@ describe("#7 the repo mount exposes no secrets", () => {
       "ls -A /workspace/.next 2>/dev/null | grep -v '^.gitkeep$' || true",
     ).trim();
     assert.equal(entries, "", `.next is not masked: ${entries}`);
+  });
+});
+
+/**
+ * Design mode (compose.design.yml). Skipped when the running container is in
+ * chat mode — these assert the *other* posture: a writable clone volume, no
+ * project-seal code anywhere, and the two published forwarder ports behaving.
+ */
+const designMode = (() => {
+  try {
+    return inContainer("printenv ENABLE_DESIGN || true").trim() === "1";
+  } catch {
+    return false;
+  }
+})();
+
+describe("#9 design mode", { skip: !designMode }, () => {
+  it("lets the agent write the clone volume", () => {
+    inContainer("touch /workspace/app/.seal-probe && rm /workspace/app/.seal-probe");
+  });
+
+  it("contains no project-seal code", () => {
+    // The whole point of the compose split: /workspace is an empty parent
+    // holding only the clone volume. Seeing anything else means someone
+    // layered compose.repo.yml into design mode.
+    const entries = inContainer("ls -A /workspace").trim();
+    assert.equal(entries, "app", `unexpected content in /workspace: ${entries}`);
+  });
+
+  it("publishes the dev forwarder (reachable, not timing out)", () => {
+    // The forwarder accepts regardless of dev-server state — a refused
+    // upstream surfaces to the client after accept — so CONNECTED is the
+    // assertion, from the HOST side this time.
+    const probe = `
+      const net = require('node:net');
+      const s = net.connect(4873, '127.0.0.1');
+      const done = (r) => { console.log(r); process.exit(0); };
+      s.on('connect', () => done('CONNECTED'));
+      s.on('error', (e) => done('ERROR ' + e.code));
+      setTimeout(() => done('TIMEOUT'), 2500);
+    `;
+    const result = execFileSync("node", ["-e", probe], { encoding: "utf8" }).trim();
+    assert.equal(result, "CONNECTED");
+  });
+
+  it("blocks /api/exec through the dashboard proxy", () => {
+    // The dashboard itself is tokenless and CAN exec. The L7 proxy exists to
+    // make that unreachable from the host; everything else passes through.
+    const status = execFileSync(
+      "curl",
+      ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
+       "-X", "POST", "http://127.0.0.1:4849/api/exec"],
+      { encoding: "utf8" },
+    ).trim();
+    assert.equal(status, "403");
+  });
+
+  it("blocks /api/exec spelled through an encoded path", () => {
+    const status = execFileSync(
+      "curl",
+      ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
+       "-X", "POST", "--path-as-is", "http://127.0.0.1:4849/%61pi//exec"],
+      { encoding: "utf8" },
+    ).trim();
+    assert.equal(status, "403");
   });
 });

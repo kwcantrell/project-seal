@@ -1,0 +1,58 @@
+# This repo's read-only mount and its secret masks — CHAT MODE ONLY.
+#
+# Layer over compose.yml (npm run sandbox:up does exactly this):
+#
+#     docker compose -f compose.yml -f compose.repo.yml up -d sandbox
+#
+# Split out of compose.yml so design mode (compose.design.yml) can run with NO
+# project-seal code in the container at all. Compose merges volume lists by
+# target path and can replace an entry but never remove one — so "no /workspace
+# mount" has to be expressed by not layering this file, not by overriding it.
+services:
+  sandbox:
+    volumes:
+      # This repo, READ-ONLY — enforced by the mount, so it holds regardless of
+      # host file permissions.
+      - .:/workspace:ro
+
+      # …and then the secrets masked back out, which is NOT redundant.
+      #
+      # Read-only stops writes, not reads. The whole reason the agent moved into
+      # a container is that on the host it was asked to read .env.local and
+      # quoted the Supabase URL back — and .env.local is gitignored but very
+      # much present on disk, so mounting the repo hands it straight back.
+      # Verified: without this line, `grep -c . /workspace/.env.local` inside
+      # the container returns 16.
+      #
+      # /dev/null over a file path masks it: the agent sees an empty file rather
+      # than a missing one, which is also a clearer signal than a confusing
+      # ENOENT.
+      #
+      # `.env.example` is masked alongside `.env.local`: it is committed and
+      # harmless, but "no .env* content reaches the agent" is a far easier
+      # invariant to keep true than one carrying exceptions.
+      #
+      # Only files that ALREADY EXIST can be listed here. Masking a path that
+      # does not exist fails the container at startup — Docker has to create the
+      # mountpoint inside /workspace, and /workspace is read-only:
+      #
+      #   error mounting "/dev/null" to rootfs at "/workspace/.env.production.local":
+      #   make mountpoint: read-only file system
+      #
+      # So this list cannot be kept ahead of .gitignore's `.env*` wildcard, and
+      # pretending otherwise is how it silently drifts. entrypoint.sh closes the
+      # gap from the other side: it refuses to start when any non-empty `.env*`
+      # survives this list, naming the file and the line to add.
+      - /dev/null:/workspace/.env.local:ro
+      - /dev/null:/workspace/.env.example:ro
+
+      # And .next masked too, for the same reason and a less obvious one: Next
+      # inlines every NEXT_PUBLIC_ value into the build output, and turbopack's
+      # cache was found to contain CLAUDE_BRIDGE_TOKEN — a server-only secret,
+      # sitting in a gitignored directory inside the mount. Verified: before
+      # this line, grepping the token's value across /workspace hit
+      # .next/cache/turbopack/*.sst.
+      #
+      # An empty read-only directory rather than a tmpfs, so ":ro means ro"
+      # stays true for the whole of /workspace with no writable island in it.
+      - ./docker/empty:/workspace/.next:ro

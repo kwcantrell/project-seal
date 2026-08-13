@@ -71,11 +71,19 @@ fi
 
 # Refuse to start if the repo mount still exposes a secret-bearing env file.
 #
-# compose.yml masks the `.env*` family by enumerating each filename, but
+# compose.repo.yml masks the `.env*` family by enumerating each filename, but
 # .gitignore ignores them by wildcard — so a new variant is secret, untracked,
 # and unmasked all at once, with nothing to notice. This turns that silent leak
 # into a container that will not boot, which is the only version of this anyone
 # would actually catch.
+#
+# The glob below is TOP-LEVEL ONLY, and deliberately so — do not "fix" it into
+# a recursive check. In design mode /workspace/app holds a cloned repo whose
+# .env* files are supposed to be agent-visible (the agent runs that repo's dev
+# server); a recursive check would refuse to boot on any legitimately
+# env-carrying clone. The invariant guarded here is "project-seal's own env
+# files never reach the agent", and those only ever sit at the top of the
+# mount.
 repo_dir="${BRIDGE_REPO_DIR:-/workspace}"
 if [ -d "$repo_dir" ]; then
     leaked=""
@@ -124,10 +132,40 @@ if [ "$(id -u)" = "0" ]; then
     # rather than a permissions one.
     chown "$SANDBOX_USER" "$home" 2>/dev/null || true
 
+    # Same problem, design mode's clone volume: it has no image directory to
+    # inherit ownership from (unlike /work), so an empty seal-claude-design-app
+    # volume arrives root-owned and `git clone` into it fails as the agent.
+    if [ -d /workspace/app ]; then
+        chown "$SANDBOX_USER" /workspace/app 2>/dev/null || true
+    fi
+
     # gosu does not set HOME, and the image deliberately doesn't either, so a
     # process started here would inherit root's. Everything that persists — the
     # claude login, session transcripts — is addressed relative to HOME.
     export HOME="$home"
+
+    # Design mode: the agent commits and (optionally) pushes in /workspace/app,
+    # so it needs a commit identity and — when a PAT is provided — credentials.
+    #
+    # The credential helper reads DESIGN_GIT_TOKEN from the environment at git
+    # run time; single quotes below are load-bearing so nothing expands here
+    # and the token is never written to disk. The token being agent-readable is
+    # not an oversight: the agent is the one pushing, and it shares a uid with
+    # the bridge anyway (see the BRIDGE_TOKEN digest dance above for the
+    # variable this does NOT apply to). Scope the PAT, not the plumbing.
+    #
+    # safe.directory covers the case where the volume's ownership predates the
+    # chown above or the clone was made by a different uid.
+    if [ "${ENABLE_DESIGN:-0}" = "1" ]; then
+        gosu "$SANDBOX_USER" env HOME="$home" git config --global user.name "${DESIGN_GIT_NAME:-Seal Design Agent}" || true
+        gosu "$SANDBOX_USER" env HOME="$home" git config --global user.email "${DESIGN_GIT_EMAIL:-seal-agent@localhost}" || true
+        gosu "$SANDBOX_USER" env HOME="$home" git config --global --add safe.directory /workspace/app || true
+        if [ -n "${DESIGN_GIT_TOKEN:-}" ]; then
+            gosu "$SANDBOX_USER" env HOME="$home" git config --global credential.helper \
+                '!f(){ echo username=x-access-token; echo "password=$DESIGN_GIT_TOKEN"; };f' || true
+        fi
+    fi
+
     exec gosu "$SANDBOX_USER" "$@"
 fi
 

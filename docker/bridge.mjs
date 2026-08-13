@@ -32,6 +32,7 @@ import { createServer } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
 
 import { mcpServers } from "./mcp/servers.mjs";
+import { createDesignRuntime } from "./dev-runner.mjs";
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -247,6 +248,89 @@ function killGroup(child) {
 
   timer.unref();
   child.once("exit", () => clearTimeout(timer));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Design mode                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The /dashboard/design runtime: repo clone, dev server, log buffer, the
+ * published-port forwarders and the agent-browser dashboard proxy. Null unless
+ * compose.design.yml is layered — in chat mode none of its ports are
+ * published and none of its endpoints exist.
+ */
+const design =
+  process.env.ENABLE_DESIGN === "1"
+    ? createDesignRuntime({
+        // In design mode BRIDGE_WORK_DIR is /workspace/app: the clone target
+        // and the CLI's cwd are the same directory by construction.
+        appDir: WORK_DIR,
+        devPort: Number(process.env.DEV_APP_PORT ?? 4872),
+        devProxyPort: Number(process.env.DEV_PROXY_PORT ?? 4873),
+        dashPort: Number(process.env.AGENT_BROWSER_DASHBOARD_PORT ?? 4848),
+        dashProxyPort: Number(process.env.DASHBOARD_PROXY_PORT ?? 4849),
+        childEnv,
+        killGroup,
+      })
+    : null;
+
+/**
+ * Routes for the design runtime, reached only with a valid bridge token —
+ * same trust level as /turn, because devStart runs an arbitrary repo's dev
+ * script and repoClone rewrites the agent's cwd.
+ */
+async function handleDesign(req, res) {
+  const url = new URL(req.url, "http://bridge");
+
+  if (req.method === "GET" && url.pathname === "/repo/status") {
+    json(res, 200, await design.repoStatus());
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/dev/status") {
+    json(res, 200, design.devStatus());
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/dev/logs") {
+    json(res, 200, design.logsAfter(Number(url.searchParams.get("after") ?? 0)));
+    return;
+  }
+
+  if (req.method !== "POST") {
+    json(res, 404, { error: "Not found." });
+    return;
+  }
+
+  let body = {};
+  try {
+    const raw = await readBody(req);
+    if (raw) body = JSON.parse(raw);
+  } catch {
+    json(res, 400, { error: "Malformed request body." });
+    return;
+  }
+
+  try {
+    if (url.pathname === "/repo/clone") {
+      // Replacing the working copy under a live agent's feet is not a state
+      // anyone can reason about afterwards.
+      if (live !== null) {
+        json(res, 409, { error: "A turn is running. Stop it before cloning." });
+        return;
+      }
+      json(res, 200, await design.repoClone(body));
+    } else if (url.pathname === "/dev/start") {
+      json(res, 200, design.devStart());
+    } else if (url.pathname === "/dev/stop") {
+      json(res, 200, await design.devStop());
+    } else {
+      json(res, 404, { error: "Not found." });
+    }
+  } catch (cause) {
+    const status = Number.isInteger(cause.status) ? cause.status : 500;
+    if (status >= 500) console.error("[bridge] design request failed:", cause);
+    json(res, status, { error: cause.message, ...(cause.requiresReplace ? { requiresReplace: true } : {}) });
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -612,6 +696,14 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // Design mode: repo + dev-server management. Deliberately outside the turn
+  // slot — a running dev server must never block a turn, and status polls
+  // must never contend with one.
+  if (design && (req.url?.startsWith("/repo/") || req.url?.startsWith("/dev/"))) {
+    handleDesign(req, res);
+    return;
+  }
+
   if (req.method !== "POST" || req.url !== "/turn") {
     json(res, 404, { error: "Not found." });
     return;
@@ -619,6 +711,14 @@ const server = createServer(async (req, res) => {
 
   if (live !== null) {
     json(res, 409, { error: "A turn is already running." });
+    return;
+  }
+
+  // The one design-mode condition that DOES block a turn: the working copy —
+  // which is also the CLI's cwd — is mid-replacement.
+  const turnBlock = design?.turnBlockReason();
+  if (turnBlock) {
+    json(res, 409, { error: turnBlock });
     return;
   }
 
@@ -765,6 +865,7 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
     // A turn that has claimed the slot but not yet spawned has no process to
     // signal, and killGroup would throw on the placeholder.
     if (live && live !== PENDING) killGroup(live);
+    design?.shutdown();
     process.exit(0);
   });
 }

@@ -53,6 +53,18 @@ if [ -f .env.local ]; then
   else
     say "ok  " "CHAT_ALLOWED_USER_IDS set"
   fi
+
+  # Design mode (npm run design:up). The token is optional — public repos
+  # clone without one — so only obvious breakage is worth flagging.
+  design_token=$(grep -E '^DESIGN_GIT_TOKEN=' .env.local | cut -d= -f2- || true)
+  if [ -n "${design_token}" ]; then
+    if printf '%s' "${design_token}" | grep -q '[[:space:]]'; then
+      say "FAIL" "DESIGN_GIT_TOKEN contains whitespace — that is not a token"
+      fail=1
+    else
+      say "ok  " "DESIGN_GIT_TOKEN set (${#design_token} chars) — remember: the agent can read it, scope the PAT"
+    fi
+  fi
 else
   say "FAIL" ".env.local not found (copy .env.example)"
   fail=1

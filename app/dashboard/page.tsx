@@ -62,12 +62,20 @@ export default async function DashboardPage() {
           Chat with the Claude CLI running on this server. Restricted to
           allowlisted accounts.
         </p>
-        <Link
-          href="/dashboard/chat"
-          className="mt-4 inline-block rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
-        >
-          Open agent chat
-        </Link>
+        <div className="mt-4 flex gap-3">
+          <Link
+            href="/dashboard/chat"
+            className="inline-block rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
+          >
+            Open agent chat
+          </Link>
+          <Link
+            href="/dashboard/design"
+            className="inline-block rounded-md border border-black/15 px-4 py-2 text-sm font-medium transition-colors hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5"
+          >
+            Open design surface
+          </Link>
+        </div>
       </section>
 
       <Link
