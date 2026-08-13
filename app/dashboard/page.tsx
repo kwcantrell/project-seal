@@ -1,0 +1,67 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+
+import { logout } from "@/app/actions/auth";
+import { getCurrentUser } from "@/lib/dal";
+
+export const metadata: Metadata = { title: "Dashboard" };
+
+export default async function DashboardPage() {
+  // The real access check. verifySession() redirects to /login when there is no
+  // valid session; proxy.ts only does an optimistic pass.
+  const user = await getCurrentUser();
+
+  return (
+    <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col px-6 py-16">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Dashboard</h1>
+          <p className="mt-2 text-sm text-foreground/60">
+            You are signed in as {user.email}.
+          </p>
+        </div>
+
+        <form action={logout}>
+          <button
+            type="submit"
+            className="rounded-md border border-black/15 px-3 py-1.5 text-sm font-medium transition-colors hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5"
+          >
+            Sign out
+          </button>
+        </form>
+      </div>
+
+      <dl className="mt-10 grid gap-px overflow-hidden rounded-lg border border-black/10 bg-black/10 text-sm dark:border-white/15 dark:bg-white/15">
+        <Row label="Name" value={user.name ?? "—"} />
+        <Row label="Email" value={user.email} />
+        <Row label="User ID" value={user.id} mono />
+      </dl>
+
+      <Link
+        href="/forgot-password"
+        className="mt-6 self-start text-sm text-foreground/60 underline underline-offset-4 hover:no-underline"
+      >
+        Change password
+      </Link>
+    </main>
+  );
+}
+
+function Row({
+  label,
+  value,
+  mono,
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+}) {
+  return (
+    <div className="grid grid-cols-[8rem_1fr] gap-4 bg-background px-4 py-3">
+      <dt className="text-foreground/60">{label}</dt>
+      <dd className={mono ? "font-mono text-xs break-all" : "break-all"}>
+        {value}
+      </dd>
+    </div>
+  );
+}
