@@ -1,6 +1,6 @@
 import * as z from "zod";
 
-import { BRIDGE_TOKEN, BRIDGE_URL, isChatAllowed } from "@/lib/claude/config";
+import { BRIDGE_TOKEN, BRIDGE_URL, isAgentAllowed } from "@/lib/claude/config";
 import { getOptionalUser } from "@/lib/dal";
 
 /**
@@ -30,7 +30,15 @@ const ActionSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("code"),
     // Not logged anywhere: a live one-time OAuth credential.
-    code: z.string().min(1, "A code is required").max(2_000),
+    //
+    // No whitespace, because the bridge writes this to the CLI's stdin and a
+    // newline there would begin a second answer to whatever it asks next.
+    // Rejected at both ends rather than relying on either alone.
+    code: z
+      .string()
+      .min(1, "A code is required")
+      .max(2_000)
+      .regex(/^\S+$/, "Paste just the code, with no spaces or line breaks"),
   }),
   z.object({ action: z.literal("cancel") }),
 ]);
@@ -42,6 +50,9 @@ export async function GET(): Promise<Response> {
 
   try {
     const response = await fetch(`${BRIDGE_URL}/health`, {
+      // Required for `loggedIn`/`busy`: the bridge gives an anonymous caller
+      // liveness only, so without this the panel would think it is signed out.
+      headers: { "X-Bridge-Token": BRIDGE_TOKEN },
       signal: AbortSignal.timeout(5_000),
       cache: "no-store",
     });
@@ -122,7 +133,7 @@ async function guard(request?: Request): Promise<Response | null> {
   const user = await getOptionalUser();
   if (!user) return Response.json({ error: "Not signed in." }, { status: 401 });
 
-  if (!isChatAllowed(user.id)) {
+  if (!isAgentAllowed(user.id)) {
     return Response.json(
       { error: "This account is not allowed to use the agent." },
       { status: 403 },

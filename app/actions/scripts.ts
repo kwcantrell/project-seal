@@ -2,6 +2,7 @@
 
 import * as z from "zod";
 
+import { isAgentAllowed } from "@/lib/allowlist";
 import { verifySession } from "@/lib/dal";
 import { SCRIPT_IDS, runScript, type ScriptResult } from "@/lib/scripts";
 
@@ -20,7 +21,23 @@ const ScriptIdSchema = z.enum(SCRIPT_IDS);
 export async function runScriptAction(id: string): Promise<ScriptResult> {
   // Redirects to /login when there is no valid session. Not `if (!user)` —
   // verifySession() throws NEXT_REDIRECT, so it must not sit in a try/catch.
-  await verifySession();
+  const user = await verifySession();
+
+  // Authentication is not the boundary: anyone who can sign up passes it. This
+  // is — and it matters more here than on the chat route, because this runs on
+  // the **host** as the Next server's own uid, outside the container that
+  // exists to contain exactly this. Fails closed when the allowlist is unset.
+  if (!isAgentAllowed(user.id)) {
+    console.warn(`[scripts] denied user ${user.id} (not in CHAT_ALLOWED_USER_IDS)`);
+    return {
+      ok: false,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      durationMs: 0,
+      error: "This account is not allowed to run scripts.",
+    };
+  }
 
   const parsed = ScriptIdSchema.safeParse(id);
 

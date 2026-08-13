@@ -45,14 +45,16 @@ services:
       - NET_ADMIN
       - NET_RAW
 
-    # Lets Chrome run its OWN sandbox instead of --no-sandbox. Docker's default
-    # seccomp profile blocks the clone/unshare namespace flags Chrome's renderer
-    # sandbox is built on. The trade, taken deliberately: the browser process
-    # loses Docker's syscall filter, while the renderer — the process that
-    # actually parses hostile pages — gains Chrome's namespace sandbox and its
-    # own stricter seccomp-bpf policy.
-    security_opt:
-      - seccomp=unconfined
+    # NOTE: `seccomp=unconfined` deliberately does NOT live here. It buys Chrome
+    # its own namespace sandbox, which is only a trade worth making when Chrome
+    # is actually running — and the browser MCP is off by default, so the
+    # default container would have been dropping Docker's syscall filter and
+    # getting nothing back for it, while running an agent at bypassPermissions
+    # with NET_ADMIN. It now lives in compose.browser.yml:
+    #
+    #     docker compose -f compose.yml -f compose.browser.yml up -d sandbox
+    #
+    # See docker/README.md.
 
     command: ["node", "/usr/local/lib/bridge.mjs"]
 
@@ -125,9 +127,25 @@ services:
       #
       # /dev/null over a file path masks it: the agent sees an empty file rather
       # than a missing one, which is also a clearer signal than a confusing
-      # ENOENT. .env.example is deliberately NOT masked — it is committed and
-      # every value in it is blank.
+      # ENOENT.
+      #
+      # `.env.example` is masked alongside `.env.local`: it is committed and
+      # harmless, but "no .env* content reaches the agent" is a far easier
+      # invariant to keep true than one carrying exceptions.
+      #
+      # Only files that ALREADY EXIST can be listed here. Masking a path that
+      # does not exist fails the container at startup — Docker has to create the
+      # mountpoint inside /workspace, and /workspace is read-only:
+      #
+      #   error mounting "/dev/null" to rootfs at "/workspace/.env.production.local":
+      #   make mountpoint: read-only file system
+      #
+      # So this list cannot be kept ahead of .gitignore's `.env*` wildcard, and
+      # pretending otherwise is how it silently drifts. entrypoint.sh closes the
+      # gap from the other side: it refuses to start when any non-empty `.env*`
+      # survives this list, naming the file and the line to add.
       - /dev/null:/workspace/.env.local:ro
+      - /dev/null:/workspace/.env.example:ro
 
       # And .next masked too, for the same reason and a less obvious one: Next
       # inlines every NEXT_PUBLIC_ value into the build output, and turbopack's

@@ -1,0 +1,23 @@
+# Browser mode. Layer this over compose.yml, never on its own:
+#
+#     docker compose -f compose.yml -f compose.browser.yml up -d sandbox
+#
+# Everything here exists to let Chrome run, and everything here costs something,
+# which is why it is not the default. `npm run sandbox:up` builds the plain
+# configuration; the browser MCP is opt-in and so is the posture it needs.
+services:
+  sandbox:
+    environment:
+      ENABLE_BROWSER_MCP: "1"
+
+    # Lets Chrome run its OWN sandbox instead of --no-sandbox. Docker's default
+    # seccomp profile blocks the clone/unshare namespace flags Chrome's renderer
+    # sandbox is built on.
+    #
+    # The trade, taken deliberately and only here: the container loses Docker's
+    # syscall filter, while the renderer — the process that actually parses
+    # hostile pages — gains Chrome's namespace sandbox and its own stricter
+    # seccomp-bpf policy. Applied to the default container, where Chrome never
+    # starts, it would have been all cost and no benefit.
+    security_opt:
+      - seccomp=unconfined

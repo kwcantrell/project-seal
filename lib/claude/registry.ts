@@ -35,6 +35,15 @@ type RegistryState = {
   reaperInstalled: boolean;
 };
 
+/**
+ * Past this, a held slot is treated as stranded rather than live.
+ *
+ * Deliberately a little longer than `TOTAL_TIMEOUT_MS` in `turn.ts`: a turn that
+ * hits its own ceiling ends and releases, so anything still here afterwards is
+ * by definition a slot whose owner is gone.
+ */
+const STALE_TURN_MS = 31 * 60_000;
+
 const REGISTRY_KEY = Symbol.for("project-seal.chat.registry");
 
 const globalRegistry = globalThis as typeof globalThis & {
@@ -67,7 +76,30 @@ export type Slot = {
  */
 export function acquireSlot(turnId: string, userId: string): Slot | null {
   const registry = state();
-  if (registry.current !== null) return null;
+
+  const held = registry.current;
+  if (held !== null) {
+    // A slot older than the ceiling `runTurn` enforces on itself cannot belong
+    // to a turn that is still legitimately running: that generator would have
+    // failed and released long ago. Anything still sitting here is a slot whose
+    // owner died without its `finally` — and because nothing else ever clears
+    // it, refusing forever would mean one lost turn disables chat until the
+    // server restarts. Reclaiming is strictly safer than wedging.
+    if (Date.now() - held.startedAt < STALE_TURN_MS) return null;
+
+    console.warn(
+      `[chat] reclaiming a slot stranded for ${Math.round(
+        (Date.now() - held.startedAt) / 60_000,
+      )} minutes (turn ${held.turnId}, user ${held.userId})`,
+    );
+    // It may still have a live process behind it in the sandbox.
+    try {
+      held.kill?.();
+    } catch (cause) {
+      console.error("[chat] failed to kill a stranded turn:", cause);
+    }
+    registry.current = null;
+  }
 
   const live: LiveTurn = { turnId, userId, startedAt: Date.now(), kill: null };
   registry.current = live;

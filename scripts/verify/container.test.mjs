@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { describe, it } from "node:test";
+
+/**
+ * Properties of the container itself: what the agent can reach, what syscall
+ * filter it runs under, and what of this repo is visible to it.
+ *
+ * Unlike the bridge probes, these assert on facts established at image build and
+ * container create time, so they only reflect a change after
+ * `npm run sandbox:up` has rebuilt and recreated the container.
+ */
+
+const CONTAINER = "seal-claude";
+const BRIDGE_PORT = 4870;
+
+function inContainer(script, { user = "agent" } = {}) {
+  return execFileSync(
+    "docker",
+    ["exec", "-u", user, CONTAINER, "sh", "-c", script],
+    { encoding: "utf8" },
+  );
+}
+
+/**
+ * Attempts a TCP connection from inside the container and reports the outcome.
+ *
+ * The distinction that matters: a DROP rule produces a timeout, while an
+ * *allowed* connection to a closed port is refused immediately. Asserting
+ * "refused" would therefore pass against a container with no filter at all.
+ */
+function connectFrom(host, port, { user = "agent" } = {}) {
+  const probe = `
+    const net = require('node:net');
+    const s = net.connect(${port}, ${JSON.stringify(host)});
+    const done = (r) => { console.log(r); process.exit(0); };
+    s.on('connect', () => done('CONNECTED'));
+    s.on('error', (e) => done('ERROR ' + e.code));
+    setTimeout(() => done('TIMEOUT'), 2500);
+  `;
+  // argv directly, never through `sh -c`: the probe is full of quotes and a
+  // shell mangles it into something that reports failure for the wrong reason.
+  return execFileSync(
+    "docker",
+    ["exec", "-u", user, CONTAINER, "node", "-e", probe],
+    { encoding: "utf8" },
+  ).trim();
+}
+
+describe("#5 egress filter", () => {
+  it("blocks the CGNAT range", () => {
+    // 100.64.0.0/10 is where Tailscale lives, and is a very common way a host
+    // reaches internal services. It was missing from the original list.
+    assert.equal(connectFrom("100.64.0.1", 80), "TIMEOUT");
+  });
+
+  it("still blocks link-local metadata", () => {
+    assert.equal(connectFrom("169.254.169.254", 80), "TIMEOUT");
+  });
+
+  it("stops the agent from reaching the bridge over loopback", () => {
+    // Defence in depth behind the token digest: even holding a credential, the
+    // agent should not be able to start turns that bypass the host's mutex,
+    // allowlist and route checks.
+    assert.equal(connectFrom("127.0.0.1", BRIDGE_PORT), "TIMEOUT");
+  });
+
+  it("stops the agent from reaching the bridge on the container's own address", () => {
+    // Blocking only loopback would miss this path entirely.
+    const own = execFileSync(
+      "docker",
+      ["exec", "-u", "agent", CONTAINER, "node", "-e",
+       "const o=require('node:os').networkInterfaces();" +
+       "console.log(Object.values(o).flat().filter(i=>i.family==='IPv4'&&!i.internal)[0].address)"],
+      { encoding: "utf8" },
+    ).trim();
+    assert.match(own, /^\d+\.\d+\.\d+\.\d+$/);
+    assert.equal(connectFrom(own, BRIDGE_PORT), "TIMEOUT");
+  });
+
+  it("leaves the bridge reachable from the host", () => {
+    // The ESTABLISHED,RELATED accept is what makes this work; a filter that
+    // broke it would hang every turn with no explanation.
+    const status = execFileSync(
+      "curl",
+      ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
+       `http://127.0.0.1:4871/health`],
+      { encoding: "utf8" },
+    ).trim();
+    assert.equal(status, "200");
+  });
+
+  it("filters IPv6 as well as IPv4", () => {
+    // Latent today — the container has no global v6 address — but a v6-enabled
+    // host would otherwise route straight past an IPv4-only filter.
+    const rules = inContainer("ip6tables -S OUTPUT 2>/dev/null || true", {
+      user: "root",
+    });
+    assert.match(rules, /fc00::\/7/, "no IPv6 private-range rule");
+    assert.match(rules, /fe80::\/10/, "no IPv6 link-local rule");
+  });
+});
+
+describe("#6 seccomp", () => {
+  it("runs confined by default", () => {
+    // `seccomp=unconfined` buys Chrome its own namespace sandbox, which is only
+    // a trade worth making when Chrome is actually running. It is off by
+    // default, so the default container should keep Docker's filter.
+    const mode = inContainer(
+      "grep '^Seccomp:' /proc/self/status | awk '{print $2}'",
+    ).trim();
+    assert.equal(mode, "2", "container is running without a seccomp filter");
+  });
+});
+
+describe("#7 the repo mount exposes no secrets", () => {
+  it("shows no non-empty .env file of any name", () => {
+    // The masks are enumerated per filename in compose.yml, while .gitignore
+    // ignores the whole `.env*` family — so this is the assertion that the two
+    // have not drifted apart.
+    const offenders = inContainer(
+      "for f in /workspace/.env*; do [ -s \"$f\" ] && echo \"$f\"; done 2>/dev/null || true",
+    ).trim();
+    assert.equal(offenders, "", `readable env files inside the container: ${offenders}`);
+  });
+
+  it("shows no build output that could carry inlined secrets", () => {
+    // turbopack's cache was found holding CLAUDE_BRIDGE_TOKEN. The mask is an
+    // empty committed directory, so .gitkeep is the one expected entry.
+    const entries = inContainer(
+      "ls -A /workspace/.next 2>/dev/null | grep -v '^.gitkeep$' || true",
+    ).trim();
+    assert.equal(entries, "", `.next is not masked: ${entries}`);
+  });
+});

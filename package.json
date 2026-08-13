@@ -7,6 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "sandbox:preflight": "bash scripts/sandbox-preflight.sh",
     "sandbox:up": "npm run sandbox:preflight && docker compose --env-file .env.local up -d --build sandbox",
     "sandbox:down": "docker compose --env-file .env.local down",
@@ -15,7 +17,8 @@
     "sandbox:shell": "docker compose --env-file .env.local exec -u agent sandbox bash",
     "sandbox:build": "docker compose --env-file .env.local build sandbox",
     "sandbox:browser-install": "docker compose --env-file .env.local exec -u agent sandbox agent-browser install",
-    "sandbox:status": "docker compose --env-file .env.local exec -u agent sandbox claude auth status"
+    "sandbox:status": "docker compose --env-file .env.local exec -u agent sandbox claude auth status",
+    "test:integration": "node --test scripts/verify/*.test.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.4",
@@ -34,6 +37,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.3.0",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^4.1.10"
   }
 }

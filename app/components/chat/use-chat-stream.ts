@@ -46,11 +46,15 @@ export function useChatStream() {
   const abortRef = useRef<AbortController | null>(null);
 
   /**
-   * Session continuity. Both live in refs as well as state because `send` reads
-   * them synchronously at call time, and a state value captured in a closure
-   * would be one turn stale.
+   * Conversation continuity. In refs rather than state because `send` reads them
+   * synchronously at call time, and a state value captured in a closure would be
+   * one turn stale.
+   *
+   * This is a conversation *key*, not a session id. The server derives the real
+   * session id from this and the signed-in user, so a key belonging to someone
+   * else is simply inert here — there is nothing worth guessing to hold onto.
    */
-  const sessionIdRef = useRef<string | null>(null);
+  const conversationIdRef = useRef<string | null>(null);
   const canResumeRef = useRef(false);
 
   const pendingRef = useRef<ChatEvent[]>([]);
@@ -121,6 +125,9 @@ export function useChatStream() {
           ? crypto.randomUUID()
           : String(Date.now());
 
+      // One key for the life of the conversation, minted on the first message.
+      conversationIdRef.current ??= crypto.randomUUID();
+
       setError(null);
       setIsStreaming(true);
       pendingRef.current = [];
@@ -139,7 +146,7 @@ export function useChatStream() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             prompt: trimmed,
-            sessionId: sessionIdRef.current ?? undefined,
+            conversationId: conversationIdRef.current,
             resume: canResumeRef.current,
           }),
           signal: controller.signal,
@@ -187,14 +194,10 @@ export function useChatStream() {
 
             pendingRef.current.push(event);
 
-            if (event.type === "system" && event.subtype === "init") {
-              const data = event.data as { session_id?: unknown };
-              if (typeof data?.session_id === "string") {
-                // Authoritative. The CLI may not use the id we asked for, and
-                // resuming the wrong one silently starts a new conversation.
-                sessionIdRef.current = data.session_id;
-              }
-            }
+            // The init frame's session_id is no longer adopted here: the server
+            // derives the id and is the only party entitled to decide it.
+            // A CLI that ignored `--session-id` would break resume, so the
+            // server checks that invariant and logs it — see `runTurn`.
 
             if (event.type === "turn_end") {
               sawTerminal = true;
@@ -240,7 +243,9 @@ export function useChatStream() {
 
   const reset = useCallback(() => {
     stop();
-    sessionIdRef.current = null;
+    // A fresh key is what makes this a new conversation rather than a cleared
+    // view of the old one — the next send mints it.
+    conversationIdRef.current = null;
     canResumeRef.current = false;
     setExchanges([]);
     setError(null);

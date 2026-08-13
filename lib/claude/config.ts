@@ -38,18 +38,11 @@ const ConfigSchema = z.object({
   CLAUDE_BRIDGE_TOKEN: z
     .string()
     .min(16, "CLAUDE_BRIDGE_TOKEN must be at least 16 characters"),
-
-  /**
-   * Comma-separated Supabase user ids. Authentication is not the boundary here
-   * — anyone who can sign up is authenticated. This is.
-   */
-  CHAT_ALLOWED_USER_IDS: z.string().default(""),
 });
 
 const parsed = ConfigSchema.safeParse({
   CLAUDE_BRIDGE_URL: process.env.CLAUDE_BRIDGE_URL,
   CLAUDE_BRIDGE_TOKEN: process.env.CLAUDE_BRIDGE_TOKEN,
-  CHAT_ALLOWED_USER_IDS: process.env.CHAT_ALLOWED_USER_IDS,
 });
 
 if (!parsed.success) {
@@ -65,20 +58,11 @@ export const BRIDGE_URL = parsed.data.CLAUDE_BRIDGE_URL.replace(/\/+$/, "");
 export const BRIDGE_TOKEN = parsed.data.CLAUDE_BRIDGE_TOKEN;
 
 /**
- * Fails closed. An unset or empty allowlist denies everyone rather than
- * allowing everyone — the failure mode of the inverse is "a deploy without this
- * variable hands a shell to every registered user", which is not something
- * anything downstream would catch.
+ * Re-exported for the call sites that already reach for chat config. The list
+ * itself lives in `lib/allowlist.ts`, which has no bridge dependency — see the
+ * note there for why that separation matters.
  */
-const ALLOWED_USER_IDS: ReadonlySet<string> = new Set(
-  parsed.data.CHAT_ALLOWED_USER_IDS.split(",")
-    .map((id) => id.trim())
-    .filter(Boolean),
-);
-
-export function isChatAllowed(userId: string): boolean {
-  return ALLOWED_USER_IDS.has(userId);
-}
+export { isAgentAllowed } from "@/lib/allowlist";
 
 /** Cheap enough to re-probe, expensive enough not to do it on every delta. */
 const HEALTH_TTL_MS = 30_000;
@@ -107,6 +91,9 @@ export async function assertRuntimeReady(): Promise<string | null> {
 
   try {
     const response = await fetch(`${BRIDGE_URL}/health`, {
+      // Unauthenticated /health reports liveness only. `loggedIn` is state, and
+      // the bridge will not hand it to an anonymous caller.
+      headers: { "X-Bridge-Token": BRIDGE_TOKEN },
       signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
       cache: "no-store",
     });
@@ -122,7 +109,11 @@ export async function assertRuntimeReady(): Promise<string | null> {
     // and the symptom is otherwise identical: an unauthenticated CLI exits
     // immediately, which without this check reaches the user as "the agent
     // stopped without finishing" and points nowhere near a login command.
-    // Deliberately not cached — the state changes the moment they log in.
+    //
+    // A signed-out result is never cached, so signing in takes effect on the
+    // next turn. A signed-in result rides the 30s success cache below along
+    // with everything else — signing *out* mid-session is not a case worth
+    // paying a probe per turn to notice.
     if (health.loggedIn !== true) {
       return "The agent sandbox is running but not signed in. Run `npm run sandbox:login`.";
     }

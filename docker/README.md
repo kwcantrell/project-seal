@@ -89,7 +89,7 @@ would be two things that can disagree about what a turn means.
 | `/workspace/.env.local` | **masked** to an empty file |
 | `/workspace/.next` | **masked** to an empty directory |
 | `/home/agent` | named volume: the container's own login and session transcripts |
-| network | outbound allowed, **except** private + link-local ranges (SSRF filter) |
+| network | outbound allowed, **except** private, link-local and CGNAT ranges, and the bridge's own port (IPv4 + IPv6) |
 | host filesystem | nothing else |
 
 The two masks are not belt-and-braces, they close a hole the repo mount would
@@ -104,10 +104,35 @@ otherwise reopen — read-only stops writes, not reads:
   holding `CLAUDE_BRIDGE_TOKEN` — a server-only secret — in
   `.next/cache/turbopack/*.sst`.
 
-`BRIDGE_TOKEN` is also stripped from the agent's own environment before the CLI
-starts. It was inherited before that was added: an agent holding it can call the
-bridge and start turns of its own, bypassing the host's mutex, its allowlist,
-and every check in the route.
+### The bridge token, and why stripping it was not enough
+
+This section previously claimed the leak was closed by removing `BRIDGE_TOKEN`
+from the agent's environment. That was wrong, and a probe found it: the agent
+runs as the **same uid** as the bridge, so it could simply read the bridge's own
+`/proc/<pid>/environ` and recover the token — then reach the bridge over
+loopback and start turns of its own, bypassing the host's mutex, its allowlist,
+and every check in the route. Verified end to end before it was fixed.
+
+Deleting the variable from inside Node does not help either, which is the
+non-obvious part: `/proc/<pid>/environ` reports the environment block as it was
+at `execve`, and `unsetenv` never rewrites that region.
+
+Three things close it, and the first is the one that matters:
+
+1. **The container never receives the plaintext.** `entrypoint.sh` hashes
+   `BRIDGE_TOKEN` and `unset`s it *before* exec'ing the bridge, so only
+   `BRIDGE_TOKEN_SHA256` is ever in an environment the agent can read. The
+   digest is not a bearer credential — what arrives on the wire is hashed before
+   it is compared, so holding the digest does not let anyone authenticate.
+2. **The egress filter blocks the bridge port** for the agent's uid, so even a
+   valid credential could not be used from inside. Scoped by uid so the
+   healthcheck, which runs as root, still works; and matched by port rather than
+   by loopback address, because the agent can also reach the bridge on the
+   container's own address.
+3. `BRIDGE_TOKEN` remains in `PRIVATE_VARS` so a child never inherits it.
+
+`scripts/verify/bridge.test.mjs` asserts all of this, including that a digest
+recovered from the bridge's memory is refused with a 401.
 
 Runs as uid 1001, which is not the uid that owns this checkout — so the repo is
 protected twice over, by the read-only mount and by ownership.
@@ -130,12 +155,16 @@ Two rules for anything added there:
 2. **Absent, not degraded** — a server with missing credentials is omitted
    entirely. A tool that exists and always errors costs context every turn.
 
-**Browser** (`ENABLE_BROWSER_MCP=1`) needs one extra step, because the
-`/home/agent` volume masks the image layer:
+**Browser** is a separate compose layer, because Chrome needs
+`seccomp=unconfined` and nothing else does:
 
 ```bash
+docker compose -f compose.yml -f compose.browser.yml up -d sandbox
 npm run sandbox:browser-install   # fetches Chrome for Testing into the volume
 ```
+
+The install step is separate because the `/home/agent` volume masks the image
+layer that would otherwise carry it.
 
 This is a *headless* browser. The sibling project (`project-seal-automate`)
 carries an X/VNC stack so a human can watch and sign in to things by hand, then
@@ -153,14 +182,33 @@ the key can have it and call PostgREST directly. Scope the credential itself —
 a role with SELECT on exactly the intended tables — and treat the allowlist as
 ergonomics rather than as a boundary.
 
+## Tests
+
+```bash
+npm test              # fast, no container: parser replay, slot lifecycle, session derivation
+npm run test:integration   # needs the sandbox up
+```
+
+The integration suite asserts the things that only exist in a real container —
+uid ownership, `/proc` visibility, iptables behaviour, and a genuine race
+between two sockets. Every check in it began as an ad-hoc probe that found a
+real defect; they live there now so the defect cannot come back quietly.
+
+Some of them only reflect a change after `npm run sandbox:up` has **rebuilt and
+recreated** the container, because they assert on facts fixed at build and
+create time. A stale container is the most likely reason for a surprising
+failure.
+
 ## Honest limits
 
 - **The bridge is an RCE endpoint on loopback.** `CLAUDE_BRIDGE_TOKEN` is what
   stands in front of it; anything local holding that token gets a shell in here.
-- **`seccomp=unconfined`** is a real trade, taken deliberately: the browser
-  process loses Docker's syscall filter, while the renderer — the process that
-  parses hostile pages — gains Chrome's own namespace sandbox and a stricter
-  seccomp policy.
+- **`seccomp=unconfined` applies only in browser mode.** It is a real trade —
+  the container loses Docker's syscall filter, while the renderer, the process
+  that parses hostile pages, gains Chrome's own namespace sandbox and a stricter
+  seccomp policy. It used to be unconditional, which meant the default
+  container paid the cost while Chrome, off by default, delivered none of the
+  benefit. It now lives in `compose.browser.yml`.
 - **The egress filter lives only as long as nothing inside removes it.**
   Host-level rules on `DOCKER-USER` cannot be undone from in here and are
   stronger; not built.

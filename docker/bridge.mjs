@@ -29,7 +29,7 @@
 
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 import { mcpServers } from "./mcp/servers.mjs";
 
@@ -53,8 +53,43 @@ const HOST = process.env.BRIDGE_BIND ?? "0.0.0.0";
  * tool access, so it is not left open to anything that can route to the
  * container. Absent means refuse everything: an unauthenticated RCE endpoint is
  * not a degraded mode worth having.
+ *
+ * **Only the digest is kept.** The agent runs as the same uid as this process,
+ * so it can read `/proc/<pid>/environ` and `/proc/<pid>/mem` — stripping the
+ * variable from the *child's* environment was not enough, and the plaintext was
+ * demonstrably recoverable from here. A digest is not a bearer credential: it
+ * cannot be replayed against this endpoint, because what arrives on the wire is
+ * hashed before it is compared.
  */
-const TOKEN = process.env.BRIDGE_TOKEN ?? "";
+const TOKEN_HASH = readTokenHash();
+
+function readTokenHash() {
+  // The normal path. `entrypoint.sh` hashes the token and drops the plaintext
+  // before exec'ing this process, so the plaintext is never in our environment
+  // and therefore never in /proc/self/environ.
+  const provided = process.env.BRIDGE_TOKEN_SHA256?.trim();
+  if (provided) {
+    if (!/^[0-9a-f]{64}$/i.test(provided)) {
+      console.error("[bridge] BRIDGE_TOKEN_SHA256 is not a sha256 hex digest.");
+      return null;
+    }
+    return Buffer.from(provided, "hex");
+  }
+
+  // Fallback for running this file directly, outside the entrypoint. Deleting
+  // afterwards keeps it out of any child's environment, but NOT out of
+  // /proc/self/environ: that reflects the block set at execve, and unsetenv
+  // does not rewrite it. Which is exactly why the entrypoint path above exists.
+  const plaintext = process.env.BRIDGE_TOKEN;
+  delete process.env.BRIDGE_TOKEN;
+  if (!plaintext) return null;
+
+  console.warn(
+    "[bridge] started with a plaintext BRIDGE_TOKEN; it is readable from " +
+      "/proc/self/environ by anything running as this uid. Prefer entrypoint.sh.",
+  );
+  return createHash("sha256").update(plaintext).digest();
+}
 
 /** Scratch, writable, and deliberately not the read-only /workspace mount. */
 const WORK_DIR = process.env.BRIDGE_WORK_DIR ?? "/work";
@@ -302,9 +337,18 @@ function killLogin() {
 
 /**
  * Starts the flow and resolves with the url the user must visit.
- * Any previous attempt is discarded — a stale one holds a dead PKCE challenge.
+ *
+ * A sign-in already in progress is **resumed, not restarted**. Killing it
+ * unconditionally meant anyone who could reach this endpoint could destroy
+ * someone else's half-finished sign-in — including by simply opening the chat
+ * page in a second tab, which reissues a link whose PKCE challenge no longer
+ * matches the code the first tab is waiting to receive.
+ *
+ * A flow that never produced a link is still discarded: there is nothing to
+ * resume, and a stale one holds a dead challenge.
  */
 async function authStart() {
+  if (auth?.url) return auth.url;
   killLogin();
 
   const child = spawn("claude", ["auth", "login", "--claudeai"], {
@@ -376,6 +420,14 @@ async function authStart() {
 async function authCode(code) {
   if (!auth) throw new Error("No sign-in is in progress. Start one first.");
 
+  // The code goes onto the CLI's stdin, where a newline ends one answer and
+  // begins the next. Anything with whitespace in it is not an OAuth code, and
+  // accepting one would let a caller feed extra lines to whatever the CLI
+  // prompts for after this.
+  if (/\s/.test(code)) {
+    return { ok: false, error: "That does not look like a code. Paste just the code." };
+  }
+
   const state = auth;
   state.child.stdin.write(`${code}\n`);
 
@@ -438,21 +490,34 @@ function nextOutcome(state) {
  */
 let live = null;
 
+/**
+ * Placeholder held between claiming the slot and having a child to put in it.
+ *
+ * A distinct value rather than a truthy flag so the shutdown path and
+ * `finish()` can tell "a turn is starting" from "a turn is running" — signalling
+ * a placeholder would throw, and treating it as a child would clear the slot out
+ * from under the real one.
+ */
+const PENDING = Symbol("pending turn");
+
+/** Real uuids only. The old `[0-9a-fA-F-]{36}` accepted 36 hyphens. */
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 /* -------------------------------------------------------------------------- */
 /* HTTP                                                                       */
 /* -------------------------------------------------------------------------- */
 
 function authorized(req) {
-  if (!TOKEN) return false;
+  if (!TOKEN_HASH) return false;
   const given = req.headers["x-bridge-token"];
   if (typeof given !== "string") return false;
 
-  const a = Buffer.from(given);
-  const b = Buffer.from(TOKEN);
-  // timingSafeEqual throws on a length mismatch, which would itself leak the
-  // length, so compare lengths first and always run the comparison.
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
+  // Hashing both sides makes them the same fixed length, so the comparison is
+  // genuinely constant-time with no early return on length — the previous
+  // version returned early on a mismatch, which leaked exactly the length its
+  // own comment said it was avoiding.
+  return timingSafeEqual(createHash("sha256").update(given).digest(), TOKEN_HASH);
 }
 
 function json(res, status, body) {
@@ -491,6 +556,16 @@ const server = createServer(async (req, res) => {
     // failure. Without it, an unauthenticated sandbox looks identical to a
     // broken one — the CLI exits instantly and the user gets "the agent stopped
     // without finishing", which points nowhere near `claude auth login`.
+    // Liveness is safe to give anyone: it is what the compose healthcheck reads
+    // and it says nothing a port scan would not. State is not — `loggedIn`
+    // costs a `claude auth status` subprocess, so an anonymous caller could
+    // otherwise force one every few seconds, and `busy` tells anything watching
+    // exactly when a turn is in flight.
+    if (!authorized(req)) {
+      json(res, 200, { ok: true });
+      return;
+    }
+
     json(res, 200, { ok: true, busy: live !== null, loggedIn: await loggedIn() });
     return;
   }
@@ -547,21 +622,38 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  /**
+   * Claim the slot **synchronously**, before the first `await`.
+   *
+   * Reading the body yields to the event loop, so two requests arriving
+   * together both used to pass the check above and both spawn a CLI — verified,
+   * not theorised. Two overlapping `--resume` runs interleave writes into one
+   * JSONL transcript and race the OAuth refresh, which is why concurrency here
+   * is a correctness requirement rather than a resource policy.
+   *
+   * Every early return below must release this, or the bridge wedges at 409
+   * until it restarts.
+   */
+  live = PENDING;
+
   let body;
   try {
     body = JSON.parse(await readBody(req));
   } catch {
+    live = null;
     json(res, 400, { error: "Malformed request body." });
     return;
   }
 
   const { prompt, sessionId, resume } = body ?? {};
   if (typeof prompt !== "string" || prompt.length === 0) {
+    live = null;
     json(res, 400, { error: "prompt is required." });
     return;
   }
-  if (typeof sessionId !== "string" || !/^[0-9a-fA-F-]{36}$/.test(sessionId)) {
+  if (typeof sessionId !== "string" || !UUID_RE.test(sessionId)) {
     // It becomes an argv value and a path segment under ~/.claude/projects.
+    live = null;
     json(res, 400, { error: "sessionId must be a uuid." });
     return;
   }
@@ -581,6 +673,8 @@ function runTurn(req, res, { prompt, sessionId, resume }) {
     });
   } catch (cause) {
     console.error("[bridge] spawn failed:", cause);
+    // Release the claim made before the body was read, or nothing runs again.
+    live = null;
     json(res, 500, { error: "Could not start the Claude CLI." });
     return;
   }
@@ -668,12 +762,14 @@ function runTurn(req, res, { prompt, sessionId, resume }) {
 /** Kill any live turn on shutdown rather than orphaning it in the container. */
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {
-    if (live) killGroup(live);
+    // A turn that has claimed the slot but not yet spawned has no process to
+    // signal, and killGroup would throw on the placeholder.
+    if (live && live !== PENDING) killGroup(live);
     process.exit(0);
   });
 }
 
-if (!TOKEN) {
+if (!TOKEN_HASH) {
   console.error(
     "[bridge] BRIDGE_TOKEN is not set. Every request will be refused — " +
       "an unauthenticated endpoint that spawns an agent is not a usable default.",

@@ -369,6 +369,20 @@ export async function* runTurn(options: TurnOptions): AsyncGenerator<ChatEvent> 
       );
     }
 
+    // The client used to adopt whatever id the init frame reported, because the
+    // CLI is not contractually bound to honour `--session-id`. Now that ids are
+    // derived server-side that adoption is gone, so the assumption becomes a
+    // checked invariant: if these ever diverge, every later `--resume` silently
+    // starts a fresh conversation instead of continuing this one.
+    const reported = normalizer.sessionId();
+    if (reported !== null && reported !== options.sessionId) {
+      console.error(
+        `[chat] turn ${turnId} asked for session ${options.sessionId} but the CLI ` +
+          `used ${reported}; resume will not work. Check --session-id handling in ` +
+          `docker/bridge.mjs cliArgs().`,
+      );
+    }
+
     if (!failure && !normalizer.finished()) {
       // The stream ended without a result frame. The CLI's stderr is captured
       // by the bridge rather than by this process, so point at where it went
@@ -463,19 +477,6 @@ function humanMs(ms: number): string {
   if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
   const minutes = ms / 60_000;
   return `${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} minutes`;
-}
-
-/**
- * The session id the CLI actually used, needed by the route to tell the client
- * what to `--resume`. Read from the events rather than the normalizer so the
- * route does not need a second handle on turn internals.
- */
-export function sessionIdFrom(event: ChatEvent): string | null {
-  if (event.type === "system" && event.subtype === "init") {
-    const data = event.data as { session_id?: unknown } | null;
-    return typeof data?.session_id === "string" ? data.session_id : null;
-  }
-  return null;
 }
 
 export type EventSink = (event: ChatEvent) => void;
