@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
+import { SandboxAuth } from "@/app/components/chat/sandbox-auth";
 import { TurnView } from "@/app/components/chat/turn-view";
 import { useChatStream } from "@/app/components/chat/use-chat-stream";
 
@@ -17,6 +18,14 @@ import { useChatStream } from "@/app/components/chat/use-chat-stream";
 export function ChatPanel() {
   const { exchanges, isStreaming, error, send, stop, reset } = useChatStream();
   const [draft, setDraft] = useState("");
+
+  // Null until the first status lands, so the composer is not disabled during
+  // the check — a brief flash of "sandbox unavailable" on every page load would
+  // be worse than a send that fails with a clear message.
+  const [sandboxReady, setSandboxReady] = useState<boolean | null>(null);
+  const handleReady = useCallback((ready: boolean) => setSandboxReady(ready), []);
+
+  const blocked = sandboxReady === false;
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
@@ -37,7 +46,7 @@ export function ChatPanel() {
   }
 
   function handleSubmit() {
-    if (!draft.trim() || isStreaming) return;
+    if (!draft.trim() || isStreaming || blocked) return;
     pinnedRef.current = true;
     void send(draft);
     setDraft("");
@@ -52,8 +61,10 @@ export function ChatPanel() {
       >
         {exchanges.length === 0 && (
           <p className="text-sm text-foreground/50">
-            Messages run the Claude CLI on this server with full tool access, in{" "}
-            <code className="font-mono text-xs">~/agent-workspace</code>.
+            Messages run the Claude CLI in an isolated container with full tool
+            access. It works in{" "}
+            <code className="font-mono text-xs">/work</code> and can read this
+            repo read-only — nothing else on this machine.
           </p>
         )}
 
@@ -66,6 +77,9 @@ export function ChatPanel() {
           </div>
         ))}
       </div>
+
+      {/* Renders nothing once the sandbox is up and signed in. */}
+      <SandboxAuth onReady={handleReady} />
 
       {error && (
         <p className="mb-3 rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-sm text-red-600 dark:text-red-400">
@@ -86,7 +100,9 @@ export function ChatPanel() {
             }
           }}
           rows={3}
-          placeholder="Ask the agent to do something…"
+          placeholder={
+            blocked ? "Sign the sandbox in first…" : "Ask the agent to do something…"
+          }
           className="min-h-[4.5rem] flex-1 resize-y rounded-md border border-black/15 bg-transparent px-3 py-2 text-sm outline-none placeholder:text-foreground/40 focus:border-foreground/40 dark:border-white/20"
         />
 
@@ -105,7 +121,7 @@ export function ChatPanel() {
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={!draft.trim()}
+            disabled={!draft.trim() || blocked}
             className="rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             Send

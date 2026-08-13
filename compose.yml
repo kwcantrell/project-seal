@@ -1,0 +1,164 @@
+# The chat agent's sandbox.
+#
+# /dashboard/chat used to spawn the Claude CLI on the host as the Next server's
+# own uid. That was verified to be no boundary at all: the agent was asked to
+# read ../project-seal/.env.local and quoted the Supabase URL back. This file is
+# what makes the containment real.
+#
+#   docker compose up -d sandbox
+#   docker compose exec -u agent sandbox claude login   # one time, interactive
+#
+# The Next server talks to the bridge over HTTP on 127.0.0.1:4871 and holds NO
+# Docker socket. That is deliberate: `docker exec` would have required mounting
+# /var/run/docker.sock into the web process, which is root-equivalent on the
+# host — containerising the agent while handing its caller host root is close to
+# a net loss. See docker/bridge.mjs for the second reason (the disconnect kill).
+name: project-seal
+
+services:
+  sandbox:
+    # Built here, from docker/Dockerfile. Self-contained on purpose: an earlier
+    # design referenced an image built in ../project-seal-automate, which made
+    # this repo undeployable on its own and only correct when that checkout sat
+    # at a specific relative path.
+    #
+    # The CLI version is pinned INSIDE the Dockerfile (2.1.231), which matters
+    # more than pinning the tag here: that is the version lib/claude/normalize.ts
+    # was characterised against, and the parser is the thing that breaks
+    # silently when it moves.
+    build:
+      context: ./docker
+    image: seal-claude:local
+
+    container_name: seal-claude
+
+    # tini as PID 1. The agent's tools fork freely and Chrome doubly so;
+    # without an init they accumulate as zombies across turns.
+    init: true
+
+    # Real Chrome crashes tabs on the 64MB /dev/shm Docker gives by default.
+    shm_size: 1gb
+
+    # Required by the egress filter in the image's entrypoint. Drop either and
+    # the filter is silently skipped — it logs, but nothing fails.
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+
+    # Lets Chrome run its OWN sandbox instead of --no-sandbox. Docker's default
+    # seccomp profile blocks the clone/unshare namespace flags Chrome's renderer
+    # sandbox is built on. The trade, taken deliberately: the browser process
+    # loses Docker's syscall filter, while the renderer — the process that
+    # actually parses hostile pages — gains Chrome's namespace sandbox and its
+    # own stricter seccomp-bpf policy.
+    security_opt:
+      - seccomp=unconfined
+
+    command: ["node", "/usr/local/lib/bridge.mjs"]
+
+    environment:
+      # entrypoint.sh starts as root to install the iptables rules, then drops
+      # to this user. NOT compose's `user:`, which would start unprivileged and
+      # make the egress step impossible.
+      SANDBOX_USER: agent
+      # The image deliberately sets no HOME, so it is set here — gosu does not
+      # set one either, and a process started without it inherits root's.
+      # Everything that persists (the claude login, session transcripts, the
+      # Chrome profile) is addressed relative to HOME, and `docker compose exec`
+      # inherits this, so an interactive shell lands in the same place.
+      HOME: /home/agent
+
+      # Blocks new outbound connections to private + link-local ranges, so a
+      # page that talks the agent into fetching an internal URL cannot reach
+      # the host LAN, other containers, or 169.254.169.254. Replies on inbound
+      # connections still work — entrypoint.sh accepts ESTABLISHED,RELATED
+      # first, which is what keeps this bridge reachable through the published
+      # port (the forward arrives from the Docker gateway, inside 172.16/12).
+      ENABLE_EGRESS_FILTER: "1"
+
+      BRIDGE_PORT: "4870"
+      BRIDGE_WORK_DIR: /work
+      BRIDGE_REPO_DIR: /workspace
+      # No default. The bridge refuses every request without it rather than
+      # running open — see docker/bridge.mjs.
+      BRIDGE_TOKEN: ${CLAUDE_BRIDGE_TOKEN:?set CLAUDE_BRIDGE_TOKEN in .env.local}
+
+      # --- MCP servers (docker/mcp/servers.mjs) ---
+      # Both are absent unless explicitly configured, never half-enabled.
+      ENABLE_BROWSER_MCP: ${ENABLE_BROWSER_MCP:-0}
+      AGENT_BROWSER_SESSION: chat
+      SUPABASE_MCP_URL: ${SUPABASE_MCP_URL:-}
+      SUPABASE_MCP_KEY: ${SUPABASE_MCP_KEY:-}
+      SUPABASE_MCP_TABLES: ${SUPABASE_MCP_TABLES:-}
+
+    # Loopback only. The bridge spawns an agent with full tool access; the
+    # token in front of it is the guard, and this binding keeps it off the LAN.
+    # 4871 rather than 4870 to stay clear of project-seal-automate's own bridge
+    # if both projects ever run at once.
+    ports:
+      - "127.0.0.1:4871:4870"
+
+    volumes:
+      # The container's OWN claude login, in a named volume. Deliberately not a
+      # bind mount of the host's ~/.claude: this session is independently
+      # revocable, and the host's live credentials (plus every other plugin's
+      # OAuth secret in .credentials.json) never enter a container running an
+      # agent with full tool access. Session transcripts live here too, so
+      # --resume now survives a Next restart.
+      - agent-home:/home/agent
+
+      # Scratch. The CLI's cwd, and the only writable place it needs.
+      - agent-work:/work
+
+      # This repo, READ-ONLY — enforced by the mount, so it holds regardless of
+      # host file permissions.
+      - .:/workspace:ro
+
+      # …and then the secrets masked back out, which is NOT redundant.
+      #
+      # Read-only stops writes, not reads. The whole reason the agent moved into
+      # a container is that on the host it was asked to read .env.local and
+      # quoted the Supabase URL back — and .env.local is gitignored but very
+      # much present on disk, so mounting the repo hands it straight back.
+      # Verified: without this line, `grep -c . /workspace/.env.local` inside
+      # the container returns 16.
+      #
+      # /dev/null over a file path masks it: the agent sees an empty file rather
+      # than a missing one, which is also a clearer signal than a confusing
+      # ENOENT. .env.example is deliberately NOT masked — it is committed and
+      # every value in it is blank.
+      - /dev/null:/workspace/.env.local:ro
+
+      # And .next masked too, for the same reason and a less obvious one: Next
+      # inlines every NEXT_PUBLIC_ value into the build output, and turbopack's
+      # cache was found to contain CLAUDE_BRIDGE_TOKEN — a server-only secret,
+      # sitting in a gitignored directory inside the mount. Verified: before
+      # this line, grepping the token's value across /workspace hit
+      # .next/cache/turbopack/*.sst.
+      #
+      # An empty read-only directory rather than a tmpfs, so ":ro means ro"
+      # stays true for the whole of /workspace with no writable island in it.
+      - ./docker/empty:/workspace/.next:ro
+
+      # The bridge and its MCP servers, read-only. They are COPYd into the
+      # image too, so it runs standalone; these mounts shadow that copy so an
+      # edit takes effect on restart instead of on rebuild. Remove them and the
+      # image's own copy is what runs.
+      - ./docker/bridge.mjs:/usr/local/lib/bridge.mjs:ro
+      - ./docker/mcp:/usr/local/lib/mcp:ro
+
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4870/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  agent-home:
+    # Explicitly named so it is not re-prefixed with the project name, and so
+    # `docker volume rm` is an obvious deliberate act — deleting it destroys the
+    # container's claude login and every resumable conversation.
+    name: seal-claude-agent-home
+  agent-work:
+    name: seal-claude-agent-work

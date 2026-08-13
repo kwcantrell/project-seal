@@ -1,0 +1,170 @@
+# The chat agent's sandbox
+
+`/dashboard/chat` runs the Claude CLI **in this container**, not on the host.
+
+It used to run on the host as the Next server's own uid, and that was verified
+to be no boundary at all: the agent was asked to read
+`../project-seal/.env.local` and quoted the Supabase URL back. With
+`--permission-mode bypassPermissions` and a shared uid, `cwd` bought blast
+radius, not containment.
+
+## First run
+
+```bash
+npm run sandbox:up        # builds the image, starts the container
+npm run dev
+```
+
+Then **sign in from the chat page itself** — `/dashboard/chat` shows a sign-in
+panel whenever the sandbox is running but signed out. Click *Sign in*, open the
+Anthropic link, paste the code it gives you. No terminal needed, which is what
+makes this usable by someone who is not sitting at this machine.
+
+The terminal path still exists and is equivalent:
+
+```bash
+npm run sandbox:login     # claude auth login --claudeai
+npm run sandbox:status    # expect {"loggedIn": true, ...}
+```
+
+`--claudeai` is explicit rather than relying on the default: `--console`
+switches the whole feature to per-token API billing, which produces identical
+output and shows up only on a bill.
+
+### Why the browser flow is possible at all
+
+Checked, not assumed — and it is the reason no port has to be published:
+
+- The CLI's headless login uses a **hosted** callback
+  (`platform.claude.com/oauth/code/callback`), not a loopback port, so
+  Anthropic shows the user a code to copy rather than redirecting to something
+  inside the container.
+- It reads that code from **plain stdin**. No TTY, so no pty dependency.
+- A bad code does not end the flow: the CLI prints `Invalid code` and
+  re-prompts, so retry works against the same running process. It does *not*
+  reliably print a fresh link, so `bridge.mjs` detects rejection from the
+  message. An earlier version waited for a new url and hung for 30s on every
+  bad paste.
+
+Signing in is gated exactly like running a turn — same session check, same
+allowlist, same origin check. It is not a lesser operation: whoever does it
+decides whose subscription every future turn spends.
+
+## Why HTTP and not `docker exec`
+
+`docker exec` was the obvious approach and is deliberately not used:
+
+1. It requires the Next server to hold `/var/run/docker.sock`, which is
+   **root-equivalent on the host**. Containerising the agent to contain it,
+   while handing its caller host root, is close to a net loss.
+2. Killing a `docker exec` client does not signal the process inside the
+   container. The disconnect kill — verified on the host by waiting for an
+   agent's own `sleep 240` to exist and confirming both it and the CLI died —
+   would have had to be re-implemented as `docker exec <c> kill -TERM -<pgid>`.
+
+Inside the container it is plain `spawn(2)` again, so `killGroup()` ported over
+unchanged, with `docker kill` as a hard backstop `docker exec` never had.
+
+```
+host                                    container
+────                                    ─────────
+/api/chat                               bridge.mjs :4870
+  auth / allowlist / CSRF / mutex          token check
+  fetch(bridge, {signal})  ──POST──▶       spawn claude (detached)
+  ◀───── raw CLI NDJSON, verbatim ─────    killGroup on socket close
+  splitLines → normalize → ChatEvent
+```
+
+The bridge is deliberately dumb: it pipes the CLI's stdout through untouched.
+All interpretation stays host-side in `lib/claude/normalize.ts`, which is
+verified against real transcripts by a replay harness. Two interpretations
+would be two things that can disagree about what a turn means.
+
+## What the agent can and cannot reach
+
+| | |
+|---|---|
+| `/work` | scratch, writable, the CLI's cwd |
+| `/workspace` | this repo, **read-only** — enforced by the mount, not by permissions |
+| `/workspace/.env.local` | **masked** to an empty file |
+| `/workspace/.next` | **masked** to an empty directory |
+| `/home/agent` | named volume: the container's own login and session transcripts |
+| network | outbound allowed, **except** private + link-local ranges (SSRF filter) |
+| host filesystem | nothing else |
+
+The two masks are not belt-and-braces, they close a hole the repo mount would
+otherwise reopen — read-only stops writes, not reads:
+
+- `.env.local` is gitignored but very much on disk. Without the mask,
+  `grep -c . /workspace/.env.local` inside the container returned 16. That file
+  is the *exact* thing the agent read on the host, which is why this whole
+  change exists.
+- `.next` is worse because it is not obvious. Next inlines every
+  `NEXT_PUBLIC_` value into build output, and turbopack's cache was found
+  holding `CLAUDE_BRIDGE_TOKEN` — a server-only secret — in
+  `.next/cache/turbopack/*.sst`.
+
+`BRIDGE_TOKEN` is also stripped from the agent's own environment before the CLI
+starts. It was inherited before that was added: an agent holding it can call the
+bridge and start turns of its own, bypassing the host's mutex, its allowlist,
+and every check in the route.
+
+Runs as uid 1001, which is not the uid that owns this checkout — so the repo is
+protected twice over, by the read-only mount and by ownership.
+
+The `claude login` here is the container's own and is independently revocable.
+The host's `~/.claude` is never mounted: it holds a live session plus every
+other plugin's OAuth secret, and none of that belongs in a container running an
+agent with full tool access.
+
+## MCP servers
+
+`mcp/servers.mjs` is the only place that decides what the agent can reach beyond
+its filesystem. Passed as `--mcp-config` with `--strict-mcp-config`, which stops
+the CLI merging any user- or project-level config it finds inside the container.
+
+Two rules for anything added there:
+
+1. **Never print to stdout** — it *is* the JSON-RPC channel, and one stray line
+   kills the server at handshake.
+2. **Absent, not degraded** — a server with missing credentials is omitted
+   entirely. A tool that exists and always errors costs context every turn.
+
+**Browser** (`ENABLE_BROWSER_MCP=1`) needs one extra step, because the
+`/home/agent` volume masks the image layer:
+
+```bash
+npm run sandbox:browser-install   # fetches Chrome for Testing into the volume
+```
+
+This is a *headless* browser. The sibling project (`project-seal-automate`)
+carries an X/VNC stack so a human can watch and sign in to things by hand, then
+let the agent attach over CDP; that flow is not reproduced here, and anything
+behind an interactive login or a Cloudflare challenge is out of reach.
+
+**Supabase** is wired but off. The credential is the security decision, not the
+wiring — read the header of `mcp/supabase.mjs` before setting one. Never a
+service-role key.
+
+Be clear-eyed about what `SUPABASE_MCP_TABLES` is: it constrains the *model's*
+tool use, not the agent's reach. An MCP server runs as the same user as the
+agent, and its credential is passed to it in the clear, so an agent that wants
+the key can have it and call PostgREST directly. Scope the credential itself —
+a role with SELECT on exactly the intended tables — and treat the allowlist as
+ergonomics rather than as a boundary.
+
+## Honest limits
+
+- **The bridge is an RCE endpoint on loopback.** `CLAUDE_BRIDGE_TOKEN` is what
+  stands in front of it; anything local holding that token gets a shell in here.
+- **`seccomp=unconfined`** is a real trade, taken deliberately: the browser
+  process loses Docker's syscall filter, while the renderer — the process that
+  parses hostile pages — gains Chrome's own namespace sandbox and a stricter
+  seccomp policy.
+- **The egress filter lives only as long as nothing inside removes it.**
+  Host-level rules on `DOCKER-USER` cannot be undone from in here and are
+  stronger; not built.
+- **Bumping `CLAUDE_CODE_VERSION`** in the Dockerfile without re-running the
+  parser replay harness is how `normalize.ts` silently starts mis-rendering.
+  The pin is 2.1.231 because that is the version its behaviour was
+  characterised against.
