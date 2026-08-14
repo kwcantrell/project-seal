@@ -201,13 +201,61 @@ describe("#9 design mode", { skip: !designMode }, () => {
     assert.equal(status, "403");
   });
 
-  it("blocks /api/exec spelled through an encoded path", () => {
+  // Every spelling below reached the upstream during review at some point.
+  // --path-as-is throughout: curl would otherwise resolve the dot segments
+  // itself and test nothing.
+  for (const path of [
+    "/%61pi//exec",        // percent-encoded first letter, doubled slash
+    "/%2561pi/exec",       // double-encoded
+    "/x/../api/exec",      // dot segments — the one that actually got through
+    "/a/b/../../api/exec",
+    "/./api/exec",
+  ]) {
+    it(`blocks /api/exec spelled as ${path}`, () => {
+      const status = execFileSync(
+        "curl",
+        ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
+         "-X", "POST", "--path-as-is", `http://127.0.0.1:4849${path}`],
+        { encoding: "utf8" },
+      ).trim();
+      assert.equal(status, "403", `${path} was not blocked`);
+    });
+  }
+
+  it("still proxies the dashboard's own API", () => {
+    // The filter is aggressive on purpose; this is the guard against it
+    // becoming aggressive enough to break the live view it exists to serve.
     const status = execFileSync(
       "curl",
       ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
-       "-X", "POST", "--path-as-is", "http://127.0.0.1:4849/%61pi//exec"],
+       "http://127.0.0.1:4849/api/sessions"],
       { encoding: "utf8" },
     ).trim();
-    assert.equal(status, "403");
+    assert.equal(status, "200");
+  });
+
+  it("offers the git PAT to its own host and no other", () => {
+    // An unscoped credential.helper answers ANY https auth challenge, so a
+    // typo'd or hostile clone URL would collect DESIGN_GIT_TOKEN without the
+    // agent reading it. Probed with a dummy token: what matters is which host
+    // git is willing to hand it to.
+    const fill = (host) =>
+      execFileSync(
+        "docker",
+        ["exec", "-u", "agent", "-e", "DESIGN_GIT_TOKEN=probe-token-value",
+         "-e", "GIT_TERMINAL_PROMPT=0", CONTAINER,
+         "sh", "-c", `printf 'protocol=https\\nhost=${host}\\n\\n' | git credential fill 2>&1 || true`],
+        { encoding: "utf8" },
+      );
+
+    const configured = inContainer("printenv DESIGN_GIT_HOST || echo github.com").trim();
+    if (!inContainer("printenv DESIGN_GIT_TOKEN || true").trim()) return; // no PAT configured
+
+    assert.match(fill(configured), /password=probe-token-value/, "the PAT is not offered to its own host");
+    assert.doesNotMatch(
+      fill("evil.example"),
+      /probe-token-value/,
+      "the PAT was offered to an unrelated host",
+    );
   });
 });

@@ -26,8 +26,15 @@ export function RepoCard({
   const [confirmingReplace, setConfirmingReplace] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
+  // designMode matters as much as running: in chat mode the bridge has no
+  // /repo/clone route at all, so an enabled button bought the user an opaque
+  // "Not found." from the bridge's catch-all instead of the actionable
+  // "restart with npm run design:up" the placeholder shows two inches below.
   const disabled =
-    submitting || repo?.cloning === true || repo?.running !== true;
+    submitting ||
+    repo?.cloning === true ||
+    repo?.running !== true ||
+    repo?.designMode === false;
 
   async function submit(replace: boolean) {
     const trimmed = url.trim();

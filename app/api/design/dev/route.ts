@@ -1,6 +1,6 @@
 import * as z from "zod";
 
-import { BRIDGE_TOKEN, BRIDGE_URL } from "@/lib/claude/config";
+import { bridgeFetch, bridgeStatus } from "@/lib/claude/bridge";
 import { guard } from "@/lib/claude/route-guard";
 
 /**
@@ -22,42 +22,19 @@ const ActionSchema = z.object({
   action: z.enum(["start", "stop", "restart"]),
 });
 
-async function bridgePost(path: string): Promise<Response> {
-  return fetch(`${BRIDGE_URL}${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Bridge-Token": BRIDGE_TOKEN,
-    },
-    body: "{}",
-    // stop waits up to ~5s for the group to die; start returns immediately.
-    signal: AbortSignal.timeout(15_000),
-    cache: "no-store",
-  });
-}
+/** stop waits up to ~5s for the group to die; start returns immediately. */
+const bridgePost = (path: string) =>
+  bridgeFetch(path, { method: "POST", timeoutMs: 15_000 });
 
 export async function GET(): Promise<Response> {
   const denied = await guard();
   if (denied) return denied;
 
-  try {
-    const response = await fetch(`${BRIDGE_URL}/dev/status`, {
-      headers: { "X-Bridge-Token": BRIDGE_TOKEN },
-      signal: AbortSignal.timeout(10_000),
-      cache: "no-store",
-    });
-    if (!response.ok) {
-      return Response.json({
-        running: false,
-        designMode: response.status !== 404,
-        state: "idle",
-      });
-    }
-    const payload = await response.json();
-    return Response.json({ running: true, designMode: true, ...payload });
-  } catch {
-    return Response.json({ running: false, state: "idle" });
-  }
+  // Same normaliser as /api/design/repo. These two are polled together and
+  // rendered side by side, so a private copy of this mapping in either route
+  // shows up immediately as two components contradicting each other.
+  const status = await bridgeStatus("/dev/status");
+  return Response.json({ state: "idle", ...status });
 }
 
 export async function POST(request: Request): Promise<Response> {

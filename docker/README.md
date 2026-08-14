@@ -159,9 +159,15 @@ Two rules for anything added there:
 `seccomp=unconfined` and nothing else does:
 
 ```bash
-docker compose -f compose.yml -f compose.browser.yml up -d sandbox
+docker compose -f compose.yml -f compose.repo.yml -f compose.browser.yml up -d sandbox
 npm run sandbox:browser-install   # fetches Chrome for Testing into the volume
 ```
+
+`compose.repo.yml` is not optional in chat mode: it carries this repo's
+`/workspace` mount and the `.env*` masks over it. Leave it out and the agent
+boots with no repo at all — and the drift check in
+`scripts/verify/container.test.mjs` #7 passes vacuously, because its
+`/workspace/.env*` glob then matches nothing.
 
 The install step is separate because the `/home/agent` volume masks the image
 layer that would otherwise carry it.
@@ -223,14 +229,28 @@ Design-mode honest limits, on top of the standing ones below:
   host. The upgrade path if this ever serves more than one person: the bridge
   mints a short-lived HMAC the design page passes as a query param, the proxy
   swaps it for a cookie, and everything without the cookie is refused.
+- **Cloning a repo and pressing Start runs that repo's code**, and there is no
+  version of this feature where it does not: `npm run dev` *is* the repo's
+  code, and an install lifecycle script is no different in kind. That code runs
+  as the agent uid, so it can read `/home/agent` — which holds the container's
+  own Claude OAuth login and every chat transcript — and the egress filter
+  permits the public internet. **Treat "clone this URL" as "run this code",
+  because it is.** What the runner does do is deny that code the git PAT
+  (`DESIGN_GIT_TOKEN` is stripped from the install and dev-server environment;
+  `git clone` and the agent's own git keep it). The real fix, if this ever
+  needs to be safe rather than merely honest, is to run the dev server as a
+  second uid that cannot read `/home/agent`; not built.
 - **The cloned repo is fully agent-visible and agent-writable**, its `.env*`
   files included — the agent has to run its dev server. Do not point this at a
   repo whose secrets you would not hand to the agent. The boot-time env check
   deliberately scans only `/workspace` top-level for the same reason
   (see the comment in `entrypoint.sh`).
 - **`DESIGN_GIT_TOKEN` is agent-readable by design** — the agent is the one
-  pushing. Scope the PAT to the repos being designed on, never a broad account
-  token.
+  pushing. It is offered to exactly one host (`DESIGN_GIT_HOST`, default
+  `github.com`): an unscoped credential helper hands the token to any https
+  server that issues an auth challenge, so a typo'd or hostile clone URL would
+  have collected it. Scope the PAT to the repos being designed on as well,
+  never a broad account token.
 - **Clones must come from public hosts.** The egress filter drops new
   connections to private ranges, so a git host on the LAN is unreachable.
 - **Mode switches break `--resume`.** CLI transcripts are cwd-scoped, so

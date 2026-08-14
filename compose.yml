@@ -5,8 +5,13 @@
 # read ../project-seal/.env.local and quoted the Supabase URL back. This file is
 # what makes the containment real.
 #
-#   docker compose up -d sandbox
+#   npm run sandbox:up                                  # chat mode
 #   docker compose exec -u agent sandbox claude login   # one time, interactive
+#
+# Chat mode needs compose.repo.yml layered on top of this file — it carries
+# this repo's /workspace mount and the masks over its .env files. The npm
+# scripts do that; a bare `docker compose up -d sandbox` does not, and boots an
+# agent with no repo.
 #
 # The Next server talks to the bridge over HTTP on 127.0.0.1:4871 and holds NO
 # Docker socket. That is deliberate: `docker exec` would have required mounting

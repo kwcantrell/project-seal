@@ -28,6 +28,8 @@ import { AGENT_DASHBOARD_URL, DESIGN_APP_URL } from "@/lib/design/config";
 export type RepoStatus = {
   running: boolean;
   designMode?: boolean;
+  /** Set when the bridge answered with a status instead of a design payload. */
+  error?: string;
   cloned?: boolean;
   cloning?: boolean;
   cloneError?: string | null;
@@ -320,6 +322,10 @@ function AppPlaceholder({
     message = "Checking the sandbox…";
   } else if (!repo.running) {
     message = "The sandbox is not running. Start it with `npm run design:up`.";
+  } else if (repo.error) {
+    // A bridge that answered with a status rather than a payload — broken, not
+    // merely in the wrong mode, and the two need different fixes.
+    message = `${repo.error} Check \`npm run design:logs\`.`;
   } else if (repo.designMode === false) {
     message =
       "The sandbox is running in chat mode. Restart it with `npm run design:up` to enable the design surface.";

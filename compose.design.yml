@@ -25,6 +25,12 @@
 #     check scans only $BRIDGE_REPO_DIR = /workspace top-level, deliberately
 #     not recursing into the clone.)
 #
+#   - CLONING A REPO AND PRESSING START RUNS THAT REPO'S CODE, as the agent
+#     uid, with /home/agent (the container's Claude login) readable and the
+#     public internet reachable. That is inherent — `npm run dev` is the
+#     repo's code. The runner denies it DESIGN_GIT_TOKEN, which is the one
+#     credential it has no use for. See docker/README.md.
+#
 #   - DESIGN_GIT_TOKEN is deliberately agent-readable (the agent and bridge
 #     share a uid; the agent needs it to push). Use a fine-grained PAT scoped
 #     to the repos you design on — never a broad account token.
@@ -62,6 +68,12 @@ services:
       # pushing the agent's branches. Wired as a git credential helper that
       # reads the environment — the token is never written to disk.
       DESIGN_GIT_TOKEN: ${DESIGN_GIT_TOKEN:-}
+
+      # The ONE host that PAT is offered to. Scoping is the whole point: an
+      # unscoped helper hands the token to any https server that asks for
+      # auth, so a typo'd or hostile clone URL would exfiltrate it without the
+      # agent doing anything. Change this only to design on a different forge.
+      DESIGN_GIT_HOST: ${DESIGN_GIT_HOST:-github.com}
 
       # Commit identity for the agent's commits.
       DESIGN_GIT_NAME: ${DESIGN_GIT_NAME:-Seal Design Agent}

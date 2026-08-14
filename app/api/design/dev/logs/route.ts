@@ -1,4 +1,4 @@
-import { BRIDGE_TOKEN, BRIDGE_URL } from "@/lib/claude/config";
+import { bridgeFetch } from "@/lib/claude/bridge";
 import { guard } from "@/lib/claude/route-guard";
 
 /**
@@ -17,18 +17,13 @@ export async function GET(request: Request): Promise<Response> {
 
   const after = Number(new URL(request.url).searchParams.get("after") ?? 0);
 
+  const cursor = Number.isFinite(after) ? after : 0;
+
   try {
-    const response = await fetch(
-      `${BRIDGE_URL}/dev/logs?after=${Number.isFinite(after) ? after : 0}`,
-      {
-        headers: { "X-Bridge-Token": BRIDGE_TOKEN },
-        signal: AbortSignal.timeout(10_000),
-        cache: "no-store",
-      },
-    );
-    if (!response.ok) return Response.json({ lines: [], next: after });
+    const response = await bridgeFetch(`/dev/logs?after=${cursor}`);
+    if (!response.ok) return Response.json({ lines: [], next: cursor });
     return Response.json(await response.json());
   } catch {
-    return Response.json({ lines: [], next: after });
+    return Response.json({ lines: [], next: cursor });
   }
 }

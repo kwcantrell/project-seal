@@ -41,6 +41,9 @@ const CLONE_TIMEOUT_MS = 10 * 60_000;
 /** How long devStop waits for the process group to actually die. */
 const STOP_TIMEOUT_MS = 5_000;
 
+/** How long a restart waits for the old dev server to release the port. */
+const PORT_FREE_TIMEOUT_MS = 10_000;
+
 /** Log ring buffer bounds. Entries are single lines. */
 const LOG_MAX_LINES = 1_000;
 
@@ -80,6 +83,31 @@ export function createDesignRuntime({
       logs.push({ seq: ++logSeq, ts: Date.now(), source, line });
     }
     if (logs.length > LOG_MAX_LINES) logs.splice(0, logs.length - LOG_MAX_LINES);
+  }
+
+  /**
+   * Environment for the CLONED REPO's own processes — its install lifecycle
+   * scripts and its dev server.
+   *
+   * The agent's environment minus DESIGN_GIT_TOKEN. Running a stranger's code
+   * is inherent to this feature (`npm run dev` is repo code by definition, and
+   * a postinstall script is no different in kind), so this is not a sandbox —
+   * it is blast-radius reduction. That code has no use for the git PAT, and
+   * handing a postinstall script a credential it does not need is free
+   * exposure: it could push to every repo the token covers, or simply POST it
+   * out, without the agent being involved at all.
+   *
+   * `git clone` deliberately still gets the full environment — that is the one
+   * operation the token exists for — as does the Claude CLI itself, so the
+   * agent's own `git push` keeps working.
+   *
+   * Accepted cost: installing a PRIVATE `git+https` dependency now fails with
+   * git's own "could not read Username" instead of silently authenticating.
+   */
+  function repoChildEnv() {
+    const env = { ...childEnv() };
+    delete env.DESIGN_GIT_TOKEN;
+    return env;
   }
 
   function attachOutput(child, source) {
@@ -205,7 +233,7 @@ export function createDesignRuntime({
 
     clone.running = true;
     clone.error = null;
-    doClone(parsed, branchRef, existing)
+    doClone(parsed, branchRef)
       .catch((cause) => {
         clone.error = cause.message;
         pushLog("clone", `clone failed: ${cause.message}`);
@@ -217,17 +245,35 @@ export function createDesignRuntime({
     return { started: true, cloning: true };
   }
 
-  async function doClone(parsed, branchRef, existing) {
+  async function doClone(parsed, branchRef) {
     // A dev server running out of a directory that is about to be emptied is
     // not a state worth reasoning about.
     await devStop();
 
     pushLog("clone", `cloning ${parsed.toString()}${branchRef ? ` (${branchRef})` : ""}`);
+
+    // The directory is listed HERE, after the stop — not reused from
+    // repoClone's pre-check listing, which is taken before it. A dev server
+    // shutting down writes as it goes (.next/cache, trace files), and a
+    // killed mid-flight install leaves node_modules entries; none of those
+    // paths are in the older listing, so deleting it left them behind and
+    // `git clone -- <url> .` then refused the non-empty directory — an
+    // explicitly confirmed replace failing with the working copy already
+    // half-deleted.
+    //
     // async rm, not rmSync: a stale node_modules is tens of thousands of
     // files, and a sync walk would stall every other bridge request —
     // including the turn stream — for the duration.
-    for (const entry of existing) {
+    for (const entry of readdirSync(appDir)) {
       await rm(join(appDir, entry), { recursive: true, force: true });
+    }
+
+    const leftover = readdirSync(appDir);
+    if (leftover.length > 0) {
+      // Better than letting git report "already exists and is not an empty
+      // directory", which says nothing about what is still in there.
+      pushLog("clone", `could not empty the working copy; still present: ${leftover.join(", ")}`);
+      throw httpError(500, "Could not empty the working copy before cloning.");
     }
 
     const args = ["clone", "--progress"];
@@ -304,17 +350,31 @@ export function createDesignRuntime({
   function needsInstall() {
     const nodeModules = join(appDir, "node_modules");
     if (!existsSync(nodeModules)) return true;
+
+    // npm writes this hidden lockfile at the END of a successful install, so a
+    // populated node_modules WITHOUT it is an install that was interrupted —
+    // Stop or Restart pressed while the pill read "installing", which kills
+    // the group mid-reification.
+    //
+    // This case used to fall through to `return false`, which meant the
+    // wedge was permanent: every subsequent Start saw node_modules, skipped
+    // the install, and ran `npm run dev` against half-written dependencies,
+    // exiting with "Cannot find module" and no way out short of exec'ing into
+    // the container to delete node_modules by hand.
+    if (!existsSync(join(nodeModules, ".package-lock.json"))) return true;
+
     try {
       const lockfile = join(appDir, "package-lock.json");
-      const marker = join(nodeModules, ".package-lock.json");
-      if (existsSync(lockfile) && existsSync(marker)) {
-        return statSync(lockfile).mtimeMs > statSync(marker).mtimeMs;
-      }
+      if (!existsSync(lockfile)) return false;
+      return (
+        statSync(lockfile).mtimeMs >
+        statSync(join(nodeModules, ".package-lock.json")).mtimeMs
+      );
     } catch {
       // Racing an install the agent itself is running; a spurious re-install
       // is the safe direction.
+      return true;
     }
-    return false;
   }
 
   function devStart() {
@@ -348,14 +408,25 @@ export function createDesignRuntime({
 
   async function startSequence(generation) {
     if (dev.state === "installing") {
-      const useCi = existsSync(join(appDir, "package-lock.json")) && !existsSync(join(appDir, "node_modules"));
+      // `npm ci` for the two cases where the tree should be built from
+      // scratch — a fresh clone, and a node_modules left half-written by an
+      // interrupted install (ci removes node_modules itself, which is exactly
+      // the repair that case needs). Ordinary lockfile drift uses `npm
+      // install`, which tolerates a lockfile that is merely out of step with
+      // package.json where ci hard-fails.
+      const hasLockfile = existsSync(join(appDir, "package-lock.json"));
+      const nodeModules = join(appDir, "node_modules");
+      const fromScratch =
+        !existsSync(nodeModules) ||
+        !existsSync(join(nodeModules, ".package-lock.json"));
+      const useCi = hasLockfile && fromScratch;
       const installArgs = useCi ? ["ci"] : ["install"];
       pushLog("install", `npm ${installArgs[0]} starting`);
 
       const code = await new Promise((resolve, reject) => {
         const child = spawn("npm", installArgs, {
           cwd: appDir,
-          env: childEnv(),
+          env: repoChildEnv(),
           stdio: ["ignore", "pipe", "pipe"],
           detached: true,
         });
@@ -378,6 +449,25 @@ export function createDesignRuntime({
 
     if (generation !== devGeneration) return;
 
+    // A SIGTERM'd process group does not give up its listening socket the
+    // instant the direct npm child exits: next-server workers and other
+    // framework children outlive it by a beat, and devStop resolves on the
+    // child's close (or a 5s cap), not on the port going quiet.
+    //
+    // Spawning into that window is how Restart lands the app on the WRONG
+    // PORT — dev servers auto-increment when PORT is taken, so it would come
+    // up on 4873, which is the forwarder's own published port, while the
+    // health poll and the forwarder both still watch 4872. The surface then
+    // sits in "starting" forever, and the only clue is a log line blaming the
+    // repo's dev script for a race this runner created.
+    if (!(await waitForDevPortFree())) {
+      pushLog(
+        "dev",
+        `port ${devPort} is still in use — starting anyway, but the dev server may pick a different port`,
+      );
+    }
+    if (generation !== devGeneration) return;
+
     // PORT + HOSTNAME/HOST is the convention: Next, CRA and most Node dev
     // servers honor it. A repo whose dev script ignores these (vite wants
     // `--host --port "$PORT"` in its own script) shows up in the logs as
@@ -386,7 +476,7 @@ export function createDesignRuntime({
     const child = spawn("npm", ["run", "dev"], {
       cwd: appDir,
       env: {
-        ...childEnv(),
+        ...repoChildEnv(),
         PORT: String(devPort),
         HOSTNAME: "0.0.0.0",
         HOST: "0.0.0.0",
@@ -442,6 +532,29 @@ export function createDesignRuntime({
       });
     }, 500);
     poll.unref();
+  }
+
+  /**
+   * Resolves true once nothing is accepting on the dev port, false if it is
+   * still occupied when the budget runs out. A refused connection is the
+   * signal — the same one the health poll reads, inverted.
+   */
+  function waitForDevPortFree(timeoutMs = PORT_FREE_TIMEOUT_MS) {
+    const deadline = Date.now() + timeoutMs;
+    return new Promise((resolve) => {
+      const attempt = () => {
+        const probe = netConnect(devPort, "127.0.0.1");
+        const finish = (free) => {
+          probe.destroy();
+          if (free) return resolve(true);
+          if (Date.now() >= deadline) return resolve(false);
+          setTimeout(attempt, 250).unref();
+        };
+        probe.once("connect", () => finish(false));
+        probe.once("error", () => finish(true));
+      };
+      attempt();
+    });
   }
 
   /**
@@ -551,20 +664,50 @@ export function createDesignRuntime({
   dashboardTimer.unref();
 
   /**
-   * The one rule this proxy exists to enforce. Decode before matching so
-   * %2Fapi%2Fexec and friends cannot slip past, and collapse duplicate
-   * slashes for the same reason. An undecodable path is refused outright —
-   * the upstream would decode it somehow, and guessing how is how filters
-   * get bypassed.
+   * The one rule this proxy exists to enforce.
+   *
+   * Every step here is a spelling of /api/exec that reached the upstream at
+   * some point during review, so none of them are hypothetical:
+   *
+   *   - percent-escapes (%61pi/exec), decoded to a fixed point rather than
+   *     once, so a second layer (%2561pi) cannot hide from the matcher;
+   *   - duplicate slashes (/api//exec);
+   *   - backslashes, which enough servers treat as separators to be worth
+   *     folding in;
+   *   - **dot segments** (/x/../api/exec) — the one that actually got through.
+   *     The old matcher was anchored at the start of the string, so a path
+   *     with a leading decoy segment did not match, while any upstream that
+   *     resolves `..` (the dashboard's router does) still routed it to
+   *     /api/exec: an unauthenticated exec through the proxy whose entire
+   *     purpose is to refuse it.
+   *
+   * Over-blocking is the safe direction here and is chosen deliberately: an
+   * undecodable escape is refused outright rather than guessed at, and the
+   * match is a prefix, so /api/execute goes too. The dashboard needs none of
+   * these spellings for its own UI.
    */
   function blockedDashboardPath(rawUrl) {
-    let decoded;
-    try {
-      decoded = decodeURIComponent(String(rawUrl).split("?")[0]);
-    } catch {
-      return true;
+    let path = String(rawUrl).split("?")[0].split("#")[0];
+
+    for (let i = 0; i < 3; i += 1) {
+      let next;
+      try {
+        next = decodeURIComponent(path);
+      } catch {
+        return true;
+      }
+      if (next === path) break;
+      path = next;
     }
-    return /^\/+api\/+exec/i.test(decoded.replace(/\/{2,}/g, "/"));
+
+    const resolved = [];
+    for (const segment of path.replace(/\\/g, "/").split("/")) {
+      if (segment === "" || segment === ".") continue;
+      if (segment === "..") resolved.pop();
+      else resolved.push(segment);
+    }
+
+    return /^api\/exec/i.test(resolved.join("/"));
   }
 
   const dashProxy = createHttpServer((req, res) => {

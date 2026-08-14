@@ -1,6 +1,6 @@
 import * as z from "zod";
 
-import { BRIDGE_TOKEN, BRIDGE_URL } from "@/lib/claude/config";
+import { bridgeFetch, bridgeStatus } from "@/lib/claude/bridge";
 import { guard } from "@/lib/claude/route-guard";
 
 /**
@@ -31,27 +31,11 @@ export async function GET(): Promise<Response> {
   const denied = await guard();
   if (denied) return denied;
 
-  try {
-    const response = await fetch(`${BRIDGE_URL}/repo/status`, {
-      headers: { "X-Bridge-Token": BRIDGE_TOKEN },
-      signal: AbortSignal.timeout(10_000),
-      cache: "no-store",
-    });
-    if (!response.ok) {
-      // A 404 here means the sandbox is up in CHAT mode (no design runtime).
-      // Distinguished because the fix — `npm run design:up` — is nothing like
-      // "start the container".
-      if (response.status === 404) {
-        return Response.json({ running: true, designMode: false, cloned: false });
-      }
-      return Response.json({ running: false, cloned: false });
-    }
-    const payload = await response.json();
-    return Response.json({ running: true, designMode: true, ...payload });
-  } catch {
-    // "Not running" is a normal state with a known fix, not a server error.
-    return Response.json({ running: false, cloned: false });
-  }
+  // The running/designMode trichotomy — including "up but in chat mode", whose
+  // fix (`npm run design:up`) is nothing like "start the container" — lives in
+  // bridgeStatus so this route and /api/design/dev cannot drift apart on it.
+  const status = await bridgeStatus("/repo/status");
+  return Response.json({ cloned: false, ...status });
 }
 
 export async function POST(request: Request): Promise<Response> {
@@ -74,15 +58,10 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   try {
-    const response = await fetch(`${BRIDGE_URL}/repo/clone`, {
+    const response = await bridgeFetch("/repo/clone", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Bridge-Token": BRIDGE_TOKEN,
-      },
-      body: JSON.stringify(parsed.data),
-      signal: AbortSignal.timeout(15_000),
-      cache: "no-store",
+      body: parsed.data,
+      timeoutMs: 15_000,
     });
     const payload = await response.json();
     return Response.json(payload, { status: response.status });
