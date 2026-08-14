@@ -1,8 +1,10 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { redirect } from "next/navigation";
 
 import { ChatPanel } from "@/app/components/chat/chat-panel";
 import { PreviewPane } from "@/app/components/design/preview-pane";
+import { isAgentAllowed } from "@/lib/allowlist";
 import { getCurrentUser } from "@/lib/dal";
 
 export const metadata: Metadata = { title: "Design" };
@@ -16,11 +18,17 @@ export const metadata: Metadata = { title: "Design" };
  * why the page is full-width instead of the usual centered column.
  */
 export default async function DesignPage() {
-  // The real access check for rendering the page. It is not the check that
-  // matters for doing anything — /api/chat and /api/design/* re-verify the
-  // session and the allowlist on every request, because those endpoints are
-  // reachable without ever loading this page.
   const user = await getCurrentUser();
+
+  // Decides whether the page is drawn, nothing more. /api/chat and
+  // /api/design/* re-verify both the session and the allowlist on every
+  // request — that is the check that protects execution, because those
+  // endpoints are reachable without ever loading this page. This one only stops
+  // a bookmarked url from opening a surface whose every action would be
+  // refused.
+  //
+  // redirect() throws NEXT_REDIRECT; it must not be wrapped in try/catch.
+  if (!isAgentAllowed(user.id)) redirect("/dashboard");
 
   return (
     <main className="flex h-dvh w-full">

@@ -1,17 +1,24 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { redirect } from "next/navigation";
 
 import { ChatPanel } from "@/app/components/chat/chat-panel";
+import { isAgentAllowed } from "@/lib/allowlist";
 import { getCurrentUser } from "@/lib/dal";
 
 export const metadata: Metadata = { title: "Agent" };
 
 export default async function ChatPage() {
-  // The real access check for rendering the page. It is not the check that
-  // matters for running an agent — /api/chat re-verifies the session and the
-  // allowlist on every request, because that endpoint is reachable without ever
-  // loading this page.
   const user = await getCurrentUser();
+
+  // Decides whether the page is drawn, nothing more. /api/chat re-verifies both
+  // the session and the allowlist on every request — that is the check that
+  // protects execution, because the endpoint is reachable without ever loading
+  // this page. This one only stops a bookmarked url from opening a surface
+  // whose every action would be refused.
+  //
+  // redirect() throws NEXT_REDIRECT; it must not be wrapped in try/catch.
+  if (!isAgentAllowed(user.id)) redirect("/dashboard");
 
   return (
     <main className="mx-auto flex h-dvh w-full max-w-3xl flex-col px-6 py-10">

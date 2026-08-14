@@ -1,0 +1,156 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * The allowlist is enforced where execution happens — `/api/chat`,
+ * `/api/design/*` via `guard()`, and the script action. Those checks are the
+ * security boundary and none of them move here.
+ *
+ * What these tests defend is the layer above: a signed-in user who is not on
+ * the allowlist used to see "Open agent chat" and "Open design surface" on the
+ * dashboard, click through to a fully rendered chat surface, type a message,
+ * and only then learn — from a 403 — that none of it was ever for them. The UI
+ * advertised a capability the server would refuse.
+ *
+ * These pages are async Server Components, which Vitest cannot render (see
+ * `next/dist/docs/01-app/02-guides/testing/vitest.md`). It does not need to:
+ * they are async functions returning an element tree, so the tests call them
+ * and read the tree. Child components are never invoked, but their elements
+ * still carry the props and string children that the assertions look at.
+ *
+ * `@/lib/dal` is mocked because it reaches for `next/headers`, which only
+ * exists inside a request scope. `next/navigation` is mocked so `redirect()`
+ * can be observed; the fake throws like the real one, which is also what stops
+ * the rest of the render.
+ */
+
+const getCurrentUser = vi.fn();
+const redirect = vi.fn((path: string) => {
+  throw new Error(`NEXT_REDIRECT:${path}`);
+});
+
+vi.mock("@/lib/dal", () => ({ getCurrentUser }));
+vi.mock("next/navigation", () => ({ redirect }));
+
+// `next/link` calls `createContext` at import time, which React's react-server
+// build — the resolve condition that makes `server-only` modules importable at
+// all — does not provide. Swapping it for a plain "a" keeps the element type
+// valid and leaves `href` and the children exactly where the walkers look.
+vi.mock("next/link", () => ({ default: "a" }));
+
+// The logout action pulls in the Supabase client, which validates the public
+// Supabase variables at import and throws without them. Nothing here signs out.
+vi.mock("@/app/actions/auth", () => ({ logout: vi.fn() }));
+
+// Matches CHAT_ALLOWED_USER_IDS in vitest.config.mts.
+const ALLOWED = "11111111-1111-4111-8111-111111111111";
+const STRANGER = "22222222-2222-4222-8222-222222222222";
+
+const { default: DashboardPage } = await import("@/app/dashboard/page");
+const { default: ChatPage } = await import("@/app/dashboard/chat/page");
+const { default: DesignPage } = await import("@/app/dashboard/design/page");
+
+function signedInAs(id: string) {
+  getCurrentUser.mockResolvedValue({
+    id,
+    email: "user@example.com",
+    name: null,
+    image: null,
+  });
+}
+
+/**
+ * Duck-typed rather than `isValidElement`, so the walkers do not depend on what
+ * React's `react-server` build happens to export.
+ */
+function isElement(node: unknown): node is { props: Record<string, unknown> } {
+  return typeof node === "object" && node !== null && "props" in node;
+}
+
+/** Every string leaf of the tree, in order. */
+function textOf(node: unknown): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  if (isElement(node)) return textOf(node.props.children);
+  return "";
+}
+
+/** Every `href` prop in the tree — what the user can actually navigate to. */
+function hrefsOf(node: unknown): string[] {
+  if (Array.isArray(node)) return node.flatMap(hrefsOf);
+  if (!isElement(node)) return [];
+  const children = hrefsOf(node.props.children);
+  return typeof node.props.href === "string"
+    ? [node.props.href, ...children]
+    : children;
+}
+
+beforeEach(() => {
+  getCurrentUser.mockReset();
+  redirect.mockClear();
+});
+
+describe("dashboard agent links", () => {
+  it("offers both entry points to an allowlisted user", async () => {
+    signedInAs(ALLOWED);
+
+    const tree = await DashboardPage();
+
+    expect(textOf(tree)).toContain("Open agent chat");
+    expect(textOf(tree)).toContain("Open design surface");
+    expect(hrefsOf(tree)).toEqual(
+      expect.arrayContaining(["/dashboard/chat", "/dashboard/design"]),
+    );
+  });
+
+  it("shows a user who is not on the allowlist nothing to click", async () => {
+    signedInAs(STRANGER);
+
+    const tree = await DashboardPage();
+    const text = textOf(tree);
+
+    expect(text).not.toContain("Open agent chat");
+    expect(text).not.toContain("Open design surface");
+    // The whole section goes, heading and copy included. A section whose only
+    // remaining content explains why it is empty is worse than no section.
+    expect(text).not.toContain("Restricted to allowlisted accounts");
+    expect(hrefsOf(tree)).not.toContain("/dashboard/chat");
+    expect(hrefsOf(tree)).not.toContain("/dashboard/design");
+
+    // The rest of the dashboard is untouched — otherwise this suite would pass
+    // just as happily against a page that failed to render at all.
+    expect(text).toContain("Scripts");
+    expect(text).toContain("Change password");
+  });
+
+  it("is case-insensitive about the allowlisted id", async () => {
+    // Supabase ids are lowercase, but a hand-copied allowlist entry may not be.
+    // The allowlist itself normalises; this proves the caller does not undo it.
+    signedInAs(ALLOWED.toUpperCase());
+
+    expect(textOf(await DashboardPage())).toContain("Open agent chat");
+  });
+});
+
+describe("agent pages reached by url", () => {
+  it("sends a user who is not on the allowlist back to the dashboard", async () => {
+    signedInAs(STRANGER);
+
+    // The point of the check: the surface must not render for them at all,
+    // hidden link or not.
+    await expect(ChatPage()).rejects.toThrow(/NEXT_REDIRECT/);
+    expect(redirect).toHaveBeenCalledWith("/dashboard");
+
+    redirect.mockClear();
+
+    await expect(DesignPage()).rejects.toThrow(/NEXT_REDIRECT/);
+    expect(redirect).toHaveBeenCalledWith("/dashboard");
+  });
+
+  it("renders both surfaces for an allowlisted user", async () => {
+    signedInAs(ALLOWED);
+
+    expect(textOf(await ChatPage())).toContain("Agent");
+    expect(textOf(await DesignPage())).toContain("Design");
+    expect(redirect).not.toHaveBeenCalled();
+  });
+});
