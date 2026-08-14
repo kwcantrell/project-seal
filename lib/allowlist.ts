@@ -5,14 +5,16 @@ import "server-only";
  *
  * Deliberately its own module rather than living in `lib/claude/config.ts`:
  * that module validates the sandbox bridge settings and **throws at import**
- * when they are missing. The host-side script action has nothing to do with the
- * bridge, and importing the allowlist should not be able to take the dashboard
- * down over an unrelated missing variable.
+ * when they are missing. `app/dashboard/page.tsx` imports this to decide
+ * whether to offer the agent links at all, and drawing the dashboard has
+ * nothing to do with the bridge — importing the allowlist should not be able to
+ * take the page down over an unrelated missing variable.
  *
- * One list for every execution path — the chat turn, the sandbox sign-in, and
- * the script action — because the thing being granted is identical in all three
- * cases. A second list would eventually disagree with this one, and the
- * direction it disagrees in is "someone still has access after being removed".
+ * One list for every path — the chat turn, the design surface, the sandbox
+ * sign-in, and the links that lead to them — because the thing being granted is
+ * identical in each case. A second list would eventually disagree with this
+ * one, and the direction it disagrees in is "someone still has access after
+ * being removed".
  */
 
 /**

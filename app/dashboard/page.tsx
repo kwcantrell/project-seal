@@ -2,10 +2,8 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { logout } from "@/app/actions/auth";
-import { RunScriptButton } from "@/app/components/run-script-button";
 import { isAgentAllowed } from "@/lib/allowlist";
 import { getCurrentUser } from "@/lib/dal";
-import { SCRIPTS } from "@/lib/scripts";
 
 export const metadata: Metadata = { title: "Dashboard" };
 
@@ -14,8 +12,8 @@ export default async function DashboardPage() {
   // valid session; proxy.ts only does an optimistic pass.
   const user = await getCurrentUser();
 
-  // Presentation only — /api/chat, /api/design/* and the script action each
-  // check this themselves. Hiding the section spares a user who is not on the
+  // Presentation only — /api/chat and /api/design/* each check this themselves
+  // on every request. Hiding the section spares a user who is not on the
   // allowlist from discovering that by being refused mid-sentence.
   const agentAllowed = isAgentAllowed(user.id);
 
@@ -44,23 +42,6 @@ export default async function DashboardPage() {
         <Row label="Email" value={user.email} />
         <Row label="User ID" value={user.id} mono />
       </dl>
-
-      <section className="mt-10 border-t border-black/10 pt-8 dark:border-white/15">
-        <h2 className="text-sm font-medium">Scripts</h2>
-
-        <div className="mt-4 space-y-6">
-          {/* Iterating the registry keeps this page in step with lib/scripts.ts:
-              adding an entry there is all it takes to get a working button. */}
-          {Object.entries(SCRIPTS).map(([id, script]) => (
-            <RunScriptButton
-              key={id}
-              id={id}
-              label={script.label}
-              description={script.description}
-            />
-          ))}
-        </div>
-      </section>
 
       {agentAllowed && (
         <section className="mt-10 border-t border-black/10 pt-8 dark:border-white/15">

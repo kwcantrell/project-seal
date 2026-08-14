@@ -9,13 +9,13 @@ import { emptyTurn, foldEvents, splitLines } from "@/lib/claude/events";
  * Consumes the NDJSON turn stream from /api/chat.
  *
  * **This deliberately does not use `startTransition`, and that is not an
- * oversight to fix.** `RunScriptButton` uses one because it calls a Server
- * Action from an event handler, which requires it. Here the opposite rule
- * applies: `useState` setters called inside a transition are deferred until the
- * transition completes, so wrapping the read loop would hold every token until
- * the turn ended and then paint the whole response at once — the exact
- * behaviour this feature exists to avoid. The fetch is kicked off from a plain
- * handler and pending is plain `useState`.
+ * oversight to fix.** The usual reason to reach for one — calling a Server
+ * Action from an event handler, which requires it — does not apply here, and
+ * the opposite rule does: `useState` setters called inside a transition are
+ * deferred until the transition completes, so wrapping the read loop would hold
+ * every token until the turn ended and then paint the whole response at once —
+ * the exact behaviour this feature exists to avoid. The fetch is kicked off
+ * from a plain handler and pending is plain `useState`.
  *
  * Renders are batched instead. A turn emits on the order of fifty events a
  * second for minutes; one `setState` per event is tens of thousands of renders

@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * The allowlist is enforced where execution happens — `/api/chat`,
- * `/api/design/*` via `guard()`, and the script action. Those checks are the
- * security boundary and none of them move here.
+ * The allowlist is enforced where execution happens — `/api/chat` and
+ * `/api/design/*` via `guard()`. Those checks are the security boundary and
+ * none of them move here.
  *
  * What these tests defend is the layer above: a signed-in user who is not on
  * the allowlist used to see "Open agent chat" and "Open design surface" on the
@@ -118,7 +118,7 @@ describe("dashboard agent links", () => {
 
     // The rest of the dashboard is untouched — otherwise this suite would pass
     // just as happily against a page that failed to render at all.
-    expect(text).toContain("Scripts");
+    expect(text).toContain("Sign out");
     expect(text).toContain("Change password");
   });
 

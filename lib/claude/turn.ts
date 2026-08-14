@@ -43,7 +43,7 @@ import type { Slot } from "@/lib/claude/registry";
  */
 
 /** Reset on every chunk. A Bash tool running a test suite is legitimately silent
- *  for minutes, so `lib/scripts.ts`'s 30s cap would kill real work. */
+ *  for minutes, so a cap in the tens of seconds would kill real work. */
 const IDLE_TIMEOUT_MS = 5 * 60_000;
 
 /** Absolute ceiling. Distinct from idle: a turn stuck in a tool loop stays
