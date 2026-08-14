@@ -97,6 +97,11 @@ export function PreviewPane() {
     max: 720,
     axis: "y",
     label: "Instrument dock height",
+    // The container is the whole right pane, and the preview only gets what is
+    // left after the header and the session panel. 160 let a drag with the
+    // session panel open squeeze the preview to a few pixels — the exact
+    // failure the dock exists to remove, reachable by dragging.
+    reserve: 280,
   });
 
   // The previous response, verbatim. Comparing the raw text before parsing is
@@ -436,7 +441,13 @@ function shortRepo(url: string | null | undefined): string {
 
 /* ------------------------------------------------------------------ views */
 
-/** Mounts its iframe on first visibility and never unmounts it after. */
+/**
+ * Mounts its iframe on first visibility and never unmounts it after.
+ *
+ * The PANEL always renders even before that, empty — the tab above points at it
+ * with `aria-controls`, and a reference to an element that does not exist yet is
+ * one a screen reader cannot follow.
+ */
 function BrowserFrame({
   visible,
   frameKey,
@@ -445,19 +456,21 @@ function BrowserFrame({
   frameKey: number;
 }) {
   // Unmounting would drop the dashboard's live WebSocket mid-frame.
-  if (!useEverTrue(visible)) return null;
+  const mounted = useEverTrue(visible);
   return (
     <div
       id="design-view-browser"
       role="tabpanel"
       className={visible ? "h-full" : "hidden"}
     >
-      <iframe
-        key={frameKey}
-        src={AGENT_DASHBOARD_URL}
-        title="Claude’s browser (agent-browser dashboard)"
-        className="h-full w-full border-0"
-      />
+      {mounted && (
+        <iframe
+          key={frameKey}
+          src={AGENT_DASHBOARD_URL}
+          title="Claude’s browser (agent-browser dashboard)"
+          className="h-full w-full border-0"
+        />
+      )}
     </div>
   );
 }
@@ -478,14 +491,17 @@ function CodeTab({
   code: CodeStatus | null;
   onAction: (action: Lifecycle) => Promise<void>;
 }) {
-  if (!useEverTrue(visible)) return null;
+  const mounted = useEverTrue(visible);
   return (
-    <CodePanel
-      code={code}
-      visible={visible}
-      frameKey={frameKey}
-      onAction={onAction}
-    />
+    <div
+      id="design-view-code"
+      role="tabpanel"
+      className={visible ? "h-full" : "hidden"}
+    >
+      {mounted && (
+        <CodePanel code={code} frameKey={frameKey} onAction={onAction} />
+      )}
+    </div>
   );
 }
 

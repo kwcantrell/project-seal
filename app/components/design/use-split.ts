@@ -25,8 +25,15 @@ import { useCallback, useState, useSyncExternalStore } from "react";
 
 type Axis = "x" | "y";
 
-/** Everything to the other side of the handle keeps at least this much. */
-const RESERVED = 160;
+/**
+ * Everything to the other side of the handle keeps at least this much.
+ *
+ * A default, because "the other side" is not the same size as the container:
+ * the dock's container is the whole right pane, which also holds the header
+ * and the session panel, so the preview's share is what is left after those.
+ * Callers whose container carries more than the two panes raise it.
+ */
+const DEFAULT_RESERVE = 160;
 
 export type Split = {
   size: number;
@@ -44,6 +51,7 @@ export function useSplit({
   max,
   axis,
   label,
+  reserve = DEFAULT_RESERVE,
 }: {
   /** The element the size is measured inside. */
   containerRef: React.RefObject<HTMLDivElement | null>;
@@ -51,6 +59,8 @@ export function useSplit({
   initial: number;
   min: number;
   max: number;
+  /** How much of the container this pane may never take. */
+  reserve?: number;
   /**
    * "x" measures from the container's LEFT edge (a pane on the left), "y" from
    * its BOTTOM edge (a dock at the bottom). Those are the two this surface has.
@@ -80,12 +90,12 @@ export function useSplit({
       const container = containerRef.current;
       const available = container
         ? (axis === "x" ? container.clientWidth : container.clientHeight) -
-          RESERVED
+          reserve
         : max;
       const ceiling = Math.max(min, Math.min(max, available));
       return Math.max(min, Math.min(ceiling, value));
     },
-    [axis, containerRef, max, min],
+    [axis, containerRef, max, min, reserve],
   );
 
   const commit = useCallback(
@@ -124,6 +134,9 @@ export function useSplit({
     "aria-valuemax": max,
     tabIndex: 0,
     onPointerDown: (event) => {
+      // Primary button only. Without this a right- or middle-click on the
+      // handle starts a drag, and the release commits a new size.
+      if (event.button !== 0) return;
       event.preventDefault();
       event.currentTarget.setPointerCapture(event.pointerId);
       setDragging(true);
@@ -142,6 +155,21 @@ export function useSplit({
       setDragging(false);
       commit(fromPointer(event) ?? size);
     },
+    /**
+     * The drag that never gets a pointerup.
+     *
+     * A touch or pen gesture the browser takes over, or an OS interruption,
+     * fires `pointercancel` and drops the capture — so `onPointerUp` returns at
+     * its capture check and `dragging` stays true forever. Callers gate on it:
+     * the dock keeps `pointer-events-none` on its panel, and nothing inside is
+     * clickable again until a fresh drag completes. Keep the size reached, drop
+     * the flag.
+     */
+    onPointerCancel: () => {
+      setDragging(false);
+      commit(size);
+    },
+    onLostPointerCapture: () => setDragging(false),
     onKeyDown: (event) => {
       // A splitter that can only be dragged is a splitter half the users cannot
       // reach. Arrows nudge, shift coarsens, Home/End go to the stops.

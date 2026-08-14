@@ -108,6 +108,8 @@ export function Dock({
           onToggle={() => setExpanded((open) => !open)}
         />
 
+        <Banners inspect={inspectState} />
+
         {expanded && (
           <div
             className={`min-h-0 flex-1 border-t border-line bg-background ${
@@ -173,7 +175,7 @@ function Strip({
       </TabList>
 
       <div className="ml-auto flex items-center gap-4">
-        <Measure state={state} />
+        <Measure state={state} agentBusy={Boolean(inspect?.running)} />
         <Button
           variant="ghost"
           onClick={onToggle}
@@ -229,8 +231,23 @@ function Signal({
  * the panel that shows what they produce; these two stayed because they are the
  * ones that fill three panels at once.
  */
-function Measure({ state }: { state: Inspect }) {
-  const { disabled, busy, flow } = state;
+function Measure({
+  state,
+  agentBusy,
+}: {
+  state: Inspect;
+  /**
+   * A probe the AGENT started, as reported by the main status poll.
+   *
+   * `state.disabled` knows about this too, but only from the dock's own poll —
+   * which is gated off while the dock is collapsed, exactly when this control
+   * is still on screen. Without this the button would look pressable and
+   * collect the 409 the bridge's single slot answers with.
+   */
+  agentBusy: boolean;
+}) {
+  const { busy, flow } = state;
+  const disabled = state.disabled || agentBusy;
   const [path, setPath] = useState("");
 
   /**
@@ -291,43 +308,66 @@ function Measure({ state }: { state: Inspect }) {
 
 /* ------------------------------------------------------------------ panel */
 
+/**
+ * What a probe had to say, rendered OUTSIDE the expanded gate.
+ *
+ * Measure sits in the strip and the strip outlives the panel, so an error from
+ * a press made against a closed dock has to be able to reach the screen on its
+ * own. Otherwise the button flicks back from "Measuring…" and nothing else
+ * happens, which is what a 409 from an agent-started probe looks like.
+ */
+function Banners({ inspect }: { inspect: Inspect }) {
+  const { error, state } = inspect;
+  if (!error && !state?.error && !state?.running) return null;
+
+  return (
+    <>
+      {(error || state?.error) && (
+        <p className="shrink-0 border-t border-bad-line bg-bad-soft px-4 py-2 text-xs text-bad">
+          {error ?? state?.error}
+        </p>
+      )}
+      {state?.running && (
+        <p className="shrink-0 border-t border-warn-line bg-warn-soft px-4 py-2 text-xs text-warn">
+          Running “{state.running}” in Claude’s browser…
+        </p>
+      )}
+    </>
+  );
+}
+
 /** Only the active panel is mounted, so only its poll runs. */
 function Panel({ tab, inspect }: { tab: Key; inspect: Inspect }) {
-  const { measurable, error, state } = inspect;
-
-  if (!measurable) {
+  // The server log is the bridge's shared buffer — clone, install, dev server,
+  // agent-browser — and not a measurement of a running page, so it is the one
+  // tab that must not sit behind this gate. It is exactly what the App
+  // placeholder points at while a clone or an install runs, and what it tells
+  // you to read after the dev server exits: the three states where there is no
+  // running app AND the log is the only thing left to look at.
+  if (!inspect.measurable && tab !== "log") {
     return (
-      <div className="flex h-full items-center justify-center px-6 py-8">
+      <div
+        id={PANEL_ID}
+        role="tabpanel"
+        className="flex h-full items-center justify-center px-6 py-8"
+      >
         <p className="max-w-sm text-center text-xs text-faint">
           There is no running app to measure. Start the dev server from the
-          session panel above.
+          session panel above, or open the server log to see why.
         </p>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col">
-      {(error || state?.error) && (
-        <p className="shrink-0 border-b border-bad-line bg-bad-soft px-5 py-2 text-xs text-bad">
-          {error ?? state?.error}
-        </p>
-      )}
-      {state?.running && (
-        <p className="shrink-0 border-b border-warn-line bg-warn-soft px-5 py-2 text-xs text-warn">
-          Running “{state.running}” in Claude’s browser…
-        </p>
-      )}
-
-      <div className="min-h-0 flex-1">
-        {tab === "vitals" && <VitalsPanel id={PANEL_ID} inspect={inspect} />}
-        {tab === "errors" && <ErrorsPanel id={PANEL_ID} inspect={inspect} />}
-        {tab === "console" && <ConsolePanel id={PANEL_ID} inspect={inspect} />}
-        {tab === "a11y" && <A11yPanel id={PANEL_ID} inspect={inspect} />}
-        {tab === "react" && <ReactPanel id={PANEL_ID} inspect={inspect} />}
-        {tab === "flows" && <FlowsPanel id={PANEL_ID} inspect={inspect} />}
-        {tab === "log" && <ServerLogPanel id={PANEL_ID} />}
-      </div>
-    </div>
+    <>
+      {tab === "vitals" && <VitalsPanel id={PANEL_ID} inspect={inspect} />}
+      {tab === "errors" && <ErrorsPanel id={PANEL_ID} inspect={inspect} />}
+      {tab === "console" && <ConsolePanel id={PANEL_ID} inspect={inspect} />}
+      {tab === "a11y" && <A11yPanel id={PANEL_ID} inspect={inspect} />}
+      {tab === "react" && <ReactPanel id={PANEL_ID} inspect={inspect} />}
+      {tab === "flows" && <FlowsPanel id={PANEL_ID} inspect={inspect} />}
+      {tab === "log" && <ServerLogPanel id={PANEL_ID} />}
+    </>
   );
 }

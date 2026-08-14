@@ -12,21 +12,23 @@ import type { CodeStatus, Lifecycle } from "@/lib/design/types";
  * The Code tab: VS Code (code-server) opened on the cloned repo.
  *
  * Rendered only after its tab has been visited, so `window` is available
- * during render here — the parent gates it behind `useEverTrue(visible)`, and
+ * during render here — the parent mounts it behind `useEverTrue(visible)`, and
  * the tab state starts on "app", meaning this subtree never renders on the
  * server. The URL has to come from `window.location` rather than a build-time
  * constant: code-server's session cookie is SameSite=Lax, so it is only sent
  * to a frame whose hostname matches the page's. See lib/design/config.ts.
+ *
+ * Showing and hiding belongs to the parent, which owns the tab panel element
+ * this fills — so there is no `visible` here any more, and no second wrapper
+ * applying `hidden` inside one that already has it.
  */
 
 export function CodePanel({
   code,
-  visible,
   frameKey,
   onAction,
 }: {
   code: CodeStatus | null;
-  visible: boolean;
   frameKey: number;
   onAction: (action: Lifecycle) => Promise<void>;
 }) {
@@ -39,30 +41,26 @@ export function CodePanel({
 
   if (state === "running" && embeddable) {
     return (
-      <div className={visible ? "h-full" : "hidden"}>
-        <iframe
-          key={frameKey}
-          src={url}
-          title="Editor (code-server)"
-          className="h-full w-full border-0 bg-white"
-          // The editor needs a clipboard and its own workers; it is our own
-          // container's port, not third-party content.
-          allow="clipboard-read; clipboard-write"
-        />
-      </div>
+      <iframe
+        key={frameKey}
+        src={url}
+        title="Editor (code-server)"
+        className="h-full w-full border-0 bg-white"
+        // The editor needs a clipboard and its own workers; it is our own
+        // container's port, not third-party content.
+        allow="clipboard-read; clipboard-write"
+      />
     );
   }
 
   return (
-    <div className={visible ? "h-full" : "hidden"}>
-      <CodeCard
-        code={code}
-        url={url}
-        pageHost={pageHost}
-        embeddable={embeddable}
-        onAction={onAction}
-      />
-    </div>
+    <CodeCard
+      code={code}
+      url={url}
+      pageHost={pageHost}
+      embeddable={embeddable}
+      onAction={onAction}
+    />
   );
 }
 

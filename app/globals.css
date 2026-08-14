@@ -23,9 +23,18 @@
   --line: #e5e7ea;
   --line-strong: #d3d6da;
 
-  /* Three text tones, replacing a six-step opacity ramp. Both clear 4.5:1. */
-  --muted: #5f646b;
-  --faint: #767b82;
+  /*
+   * Three text tones, replacing a six-step opacity ramp.
+   *
+   * Both clear 4.5:1 against ALL THREE grounds they are painted on —
+   * background, surface and sunken — not just against the page background.
+   * `--faint` is the tone for hints, empty states, panel labels and input
+   * placeholders, which is ordinary 12px body text and holds the normal
+   * threshold; checking it against white alone passed it at 4.26:1 on a
+   * surface where it renders at 4.01:1 and in a well at 3.81:1.
+   */
+  --muted: #5f646b; /* 5.96 on background, 5.61 on surface, 5.32 in a well */
+  --faint: #676c73; /* 5.29 on background, 4.98 on surface, 4.72 in a well */
 
   /* The semantic triad: a foreground, a fill, and a border for each. */
   --good: #047857;
@@ -76,8 +85,8 @@
     --line: #24272c;
     --line-strong: #343840;
 
-    --muted: #9ba1a9;
-    --faint: #767c85;
+    --muted: #9ba1a9; /* 7.51 on background, 7.02 on surface, 6.76 in a well */
+    --faint: #838994; /* 5.56 on background, 5.20 on surface, 5.00 in a well */
 
     --good: #34d399;
     --good-soft: #0b1f19;
