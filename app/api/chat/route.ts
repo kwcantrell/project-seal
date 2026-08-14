@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as z from "zod";
 
-import { isAgentAllowed } from "@/lib/claude/config";
+import { isAgentAllowed, warnAgentDenied } from "@/lib/claude/config";
 import { acquireSlot } from "@/lib/claude/registry";
 import { deriveSessionId } from "@/lib/claude/session";
 import { toStream } from "@/lib/claude/stream";
@@ -76,7 +76,7 @@ export async function POST(request: Request): Promise<Response> {
   // Authentication is not the boundary: anyone who can sign up passes it. This
   // is. Fails closed when the allowlist is unset.
   if (!isAgentAllowed(user.id)) {
-    console.warn(`[chat] denied user ${user.id} (not in CHAT_ALLOWED_USER_IDS)`);
+    warnAgentDenied("chat", user.id);
     return Response.json(
       { error: "This account is not allowed to use the agent." },
       { status: 403 },

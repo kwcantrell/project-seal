@@ -4,7 +4,7 @@ import { redirect } from "next/navigation";
 
 import { ChatPanel } from "@/app/components/chat/chat-panel";
 import { PreviewPane } from "@/app/components/design/preview-pane";
-import { isAgentAllowed } from "@/lib/allowlist";
+import { isAgentAllowed, warnAgentDenied } from "@/lib/allowlist";
 import { getCurrentUser } from "@/lib/dal";
 
 export const metadata: Metadata = { title: "Design" };
@@ -28,7 +28,10 @@ export default async function DesignPage() {
   // refused.
   //
   // redirect() throws NEXT_REDIRECT; it must not be wrapped in try/catch.
-  if (!isAgentAllowed(user.id)) redirect("/dashboard");
+  if (!isAgentAllowed(user.id)) {
+    warnAgentDenied("dashboard/design", user.id);
+    redirect("/dashboard");
+  }
 
   return (
     <main className="flex h-dvh w-full">

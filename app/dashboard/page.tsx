@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { logout } from "@/app/actions/auth";
-import { isAgentAllowed } from "@/lib/allowlist";
+import { isAgentAllowed, warnAgentDenied } from "@/lib/allowlist";
 import { getCurrentUser } from "@/lib/dal";
 
 export const metadata: Metadata = { title: "Dashboard" };
@@ -16,6 +16,7 @@ export default async function DashboardPage() {
   // on every request. Hiding the section spares a user who is not on the
   // allowlist from discovering that by being refused mid-sentence.
   const agentAllowed = isAgentAllowed(user.id);
+  if (!agentAllowed) warnAgentDenied("dashboard", user.id);
 
   return (
     <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col px-6 py-16">

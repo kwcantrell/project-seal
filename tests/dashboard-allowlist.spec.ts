@@ -28,6 +28,11 @@ const redirect = vi.fn((path: string) => {
   throw new Error(`NEXT_REDIRECT:${path}`);
 });
 
+// A hidden section and a bounced url are both silent, so the log is the only
+// place a misconfigured allowlist can announce itself. Silenced here, asserted
+// below.
+const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
 vi.mock("@/lib/dal", () => ({ getCurrentUser }));
 vi.mock("next/navigation", () => ({ redirect }));
 
@@ -87,6 +92,7 @@ function hrefsOf(node: unknown): string[] {
 beforeEach(() => {
   getCurrentUser.mockReset();
   redirect.mockClear();
+  warn.mockClear();
 });
 
 describe("dashboard agent links", () => {
@@ -122,6 +128,29 @@ describe("dashboard agent links", () => {
     expect(text).toContain("Change password");
   });
 
+  it("names the user and the variable in the log when it hides the section", async () => {
+    // The failure this exists for is a deploy with CHAT_ALLOWED_USER_IDS unset
+    // or mistyped. The page cannot tell that apart from a stranger visiting, so
+    // it says who was refused and which variable decided it, and the operator
+    // compares that id against the one on their own dashboard.
+    signedInAs(STRANGER);
+
+    await DashboardPage();
+
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("CHAT_ALLOWED_USER_IDS"),
+    );
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(STRANGER));
+  });
+
+  it("says nothing about a user who is allowed", async () => {
+    signedInAs(ALLOWED);
+
+    await DashboardPage();
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("is case-insensitive about the allowlisted id", async () => {
     // Supabase ids are lowercase, but a hand-copied allowlist entry may not be.
     // The allowlist itself normalises; this proves the caller does not undo it.
@@ -146,11 +175,29 @@ describe("agent pages reached by url", () => {
     expect(redirect).toHaveBeenCalledWith("/dashboard");
   });
 
+  it("logs each bounce, naming the surface that refused", async () => {
+    // Landing back on a dashboard with no Agent section explains nothing on its
+    // own, and this is the path someone takes when a link they had bookmarked
+    // stops working — the moment an operator most needs a log line.
+    signedInAs(STRANGER);
+
+    await expect(ChatPage()).rejects.toThrow(/NEXT_REDIRECT/);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("dashboard/chat"));
+
+    warn.mockClear();
+
+    await expect(DesignPage()).rejects.toThrow(/NEXT_REDIRECT/);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("dashboard/design"),
+    );
+  });
+
   it("renders both surfaces for an allowlisted user", async () => {
     signedInAs(ALLOWED);
 
     expect(textOf(await ChatPage())).toContain("Agent");
     expect(textOf(await DesignPage())).toContain("Design");
     expect(redirect).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
   });
 });

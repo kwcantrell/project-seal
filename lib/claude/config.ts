@@ -62,7 +62,7 @@ export const BRIDGE_TOKEN = parsed.data.CLAUDE_BRIDGE_TOKEN;
  * itself lives in `lib/allowlist.ts`, which has no bridge dependency — see the
  * note there for why that separation matters.
  */
-export { isAgentAllowed } from "@/lib/allowlist";
+export { isAgentAllowed, warnAgentDenied } from "@/lib/allowlist";
 
 /** Cheap enough to re-probe, expensive enough not to do it on every delta. */
 const HEALTH_TTL_MS = 30_000;

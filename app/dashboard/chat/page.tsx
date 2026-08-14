@@ -3,7 +3,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 
 import { ChatPanel } from "@/app/components/chat/chat-panel";
-import { isAgentAllowed } from "@/lib/allowlist";
+import { isAgentAllowed, warnAgentDenied } from "@/lib/allowlist";
 import { getCurrentUser } from "@/lib/dal";
 
 export const metadata: Metadata = { title: "Agent" };
@@ -18,7 +18,10 @@ export default async function ChatPage() {
   // whose every action would be refused.
   //
   // redirect() throws NEXT_REDIRECT; it must not be wrapped in try/catch.
-  if (!isAgentAllowed(user.id)) redirect("/dashboard");
+  if (!isAgentAllowed(user.id)) {
+    warnAgentDenied("dashboard/chat", user.id);
+    redirect("/dashboard");
+  }
 
   return (
     <main className="mx-auto flex h-dvh w-full max-w-3xl flex-col px-6 py-10">
