@@ -214,7 +214,11 @@ What changes, and the reasoning:
   driven from the design page and both replacing the working copy behind the
   same explicit second click:
   - `POST /repo/clone` clones an https URL into the volume.
-  - `POST /repo/create` runs `npx create-next-app@latest .` in it.
+  - `POST /repo/create` runs `npx create-next-app@latest next-app` in it and
+    moves the result up. Not `.` — `create-next-app` tests the writability of
+    the target's **parent**, which here is the root-owned `/workspace`, so
+    scaffolding in place fails with "The application path is not writable"
+    naming a path nobody can connect to the button they pressed.
 
   The agent's cwd moves to `/workspace/app`, which it can write without any
   host-uid gymnastics. Work leaves via `git push` (with `DESIGN_GIT_TOKEN` wired
@@ -226,8 +230,8 @@ What changes, and the reasoning:
 - **A non-Next repo is refused, and discarded.** After a clone (and after a
   scaffold, for the same reason a belt has braces) the runner looks for `next`
   in `dependencies` or `devDependencies` — first at the root, then in each
-  workspace the root `package.json` declares. If it is nowhere, the working copy
-  is **emptied** and the page shows why. Keeping the tree would mean every later
+  workspace it can find (see the limits below for exactly where it looks). If it
+  is nowhere, the working copy is **emptied** and the page shows why. Keeping the tree would mean every later
   caller — `devStart`, the repo card, the agent's own cwd — carrying an "unless
   it isn't really a Next app" branch, which is exactly the genericity being
   removed. Nothing is lost: the tree was fetched seconds earlier from a URL
@@ -235,8 +239,7 @@ What changes, and the reasoning:
 
   Workspaces are searched rather than the root alone because the repo this was
   built for (`autologger-2`) keeps its Next app in `web/` behind a root `dev`
-  script — root-only detection would have refused it on the first click. The
-  search is bounded by what the root declares, so it never walks a tree.
+  script — root-only detection would have refused it on the first click.
 - **The dev server is bridge-managed, and knows it is starting Next.**
   `POST /dev/start` installs dependencies when needed, then picks one of three
   shapes — the log line names which, as `via <shape>`:
@@ -324,13 +327,22 @@ Design-mode honest limits, on top of the standing ones below:
   name today", as the agent uid. It is spawned with the same reduced environment
   as the repo's own code, so it never sees `DESIGN_GIT_TOKEN`. Pin the version
   in `createNextAppArgs()` if that trade is not one you want.
-- **A monorepo gets ONE preview, and the search picks it.** Detection returns
-  the first workspace declaring `next`, in the order the root `package.json`
-  lists them; a repo with two Next apps therefore previews whichever that is,
-  with no way to say otherwise. Only *declared* workspaces are searched, so an
-  app in an undeclared subdirectory still reads as "not a Next app" and is
-  refused. Both are honest limits of a surface with one dev server and one
-  published port, not oversights.
+- **A monorepo gets ONE preview, and the search picks it.** Among workspaces
+  that declare `next`, one that also *looks* like an app (a `next.config.*`, an
+  `app/` or `pages/`, with or without `src/`) wins; declaration order only
+  breaks a remaining tie. That ordering is not cosmetic — in `autologger-2`
+  both `server/` and `web/` depend on Next and `server/` is declared first, so
+  taking the first match would preview the wrong directory. A repo with two
+  real Next apps still previews whichever the search reaches first, with no way
+  to say otherwise: one dev server, one published port.
+- **Where the search looks, and what it therefore deletes.** `workspaces` in
+  `package.json` (npm/yarn/bun), `pnpm-workspace.yaml` (pnpm, most Turborepos),
+  and `apps/*` + `packages/*` regardless — one level under each, never an
+  arbitrary walk. A Next app outside all of those reads as "not a Next.js app"
+  and **its clone is discarded**, which is a harsher failure than a wrong
+  preview and the reason the list is as wide as it is. The pnpm file is parsed
+  by hand rather than with a YAML dependency the container does not have; when
+  that parse misses, the conventional directories are what still catch the repo.
 - **The install step is still root-only.** `npm ci`/`npm install` run at the top
   of the working copy, which is right for npm workspaces and wrong for a
   monorepo whose packages install independently. Nothing detects the latter.

@@ -376,6 +376,10 @@ export function createDesignRuntime({
       })
       .finally(() => {
         clone.running = false;
+        // Cleared with it, not left behind: `cloneKind` rides on every
+        // /repo/status response, so a stale one reads as "a create is what is
+        // happening" long after nothing is.
+        clone.kind = null;
         // The repo just became a different repo; nothing about the cached
         // snapshot survives that.
         invalidateRepoStatus();
@@ -557,6 +561,37 @@ export function createDesignRuntime({
     const args = createNextAppArgs();
     pushLog("create", `npx ${args.join(" ")}`);
 
+    // EVERY failure below empties the working copy, not just a non-zero exit.
+    // A timeout kills the process group mid-install and a spawn error leaves
+    // whatever got written, and both used to reject straight past the cleanup —
+    // so the next press of either button met the "replacing it discards
+    // everything in it, including unpushed commits" confirmation, for a tree the
+    // user never received.
+    try {
+      await runCreateNextApp(args);
+    } catch (cause) {
+      await emptyAppDir("create");
+      throw cause;
+    }
+
+    // Move the project up into the working copy, which is where everything
+    // else — the install check, the dev command, the agent's cwd — expects it.
+    // Same filesystem, so these are renames rather than copies.
+    const staging = join(appDir, SCAFFOLD_DIR);
+    for (const entry of readdirSync(staging)) {
+      await rename(join(staging, entry), join(appDir, entry));
+    }
+    await rm(staging, { recursive: true, force: true });
+    pushLog("create", "create complete");
+
+    // Belt and braces: this path scaffolds Next by construction, but the check
+    // is what makes "the working copy is a Next app" true for EVERY path into
+    // it rather than for the ones we remembered.
+    await requireNextApp("create");
+  }
+
+  /** Runs the scaffolder to completion, throwing on anything but a clean exit. */
+  async function runCreateNextApp(args) {
     const code = await new Promise((resolve, reject) => {
       const child = spawn("npx", args, {
         cwd: appDir,
@@ -588,29 +623,11 @@ export function createDesignRuntime({
     });
 
     if (code !== 0) {
-      // A partial scaffold is not something to keep: it has no git history to
-      // recover from and would fail the check below anyway, less clearly.
-      await emptyAppDir("create");
       throw httpError(
         502,
         "create-next-app failed — see the logs for its own message.",
       );
     }
-
-    // Move the project up into the working copy, which is where everything
-    // else — the install check, the dev command, the agent's cwd — expects it.
-    // Same filesystem, so these are renames rather than copies.
-    const staging = join(appDir, SCAFFOLD_DIR);
-    for (const entry of readdirSync(staging)) {
-      await rename(join(staging, entry), join(appDir, entry));
-    }
-    await rm(staging, { recursive: true, force: true });
-    pushLog("create", "create complete");
-
-    // Belt and braces: this path scaffolds Next by construction, but the check
-    // is what makes "the working copy is a Next app" true for EVERY path into
-    // it rather than for the ones we remembered.
-    await requireNextApp("create");
   }
 
   /* ------------------------------------------------------------------ */

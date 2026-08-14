@@ -18,8 +18,10 @@
  * WORKSPACES ARE SEARCHED, not just the root, and that is not a nicety: the
  * repo this surface was built for keeps its Next app in `web/` behind a root
  * `dev` script, and root-only detection would have refused it on the first
- * click. The search is bounded — root, then the workspace globs the root
- * package.json itself declares — so it never walks an arbitrary tree.
+ * click. A repo this fails to find is not merely mis-previewed, it is DELETED
+ * (see requireNextApp), so the search covers npm/yarn/bun `workspaces`, pnpm's
+ * own file, and the conventional `apps/*` and `packages/*` besides. It is still
+ * bounded to one level under each of those — it never walks an arbitrary tree.
  *
  * Checked against the Next 16.3.0 docs shipped in node_modules/next/dist/docs
  * (01-app/03-api-reference/06-cli), not from memory:
@@ -84,38 +86,110 @@ export function nextAppInfo(pkg) {
 /**
  * The workspace directories a root package.json declares, relative to it.
  *
- * Only the two shapes npm itself accepts (an array, or `{ packages: [...] }`
- * for the yarn-classic spelling), and only the one glob form that matters in
- * practice: a trailing `/*`. Anything more elaborate is left to the fallback in
- * findNextApp, because a glob engine here would be a lot of code standing
- * between a user and an error message.
+ * THE COST OF MISSING ONE IS NOT A WORSE GUESS, IT IS DELETION: a Next app this
+ * does not find is reported as "not a Next.js app" and its working copy is
+ * emptied. So the sources are three, widest first, and the last one exists
+ * precisely because the first two can be wrong:
+ *
+ *   1. `workspaces` in package.json — an array, or `{ packages: [...] }` for
+ *      the yarn-classic spelling. Covers npm, yarn and bun.
+ *   2. `pnpm-workspace.yaml`, which is where pnpm and most Turborepos declare
+ *      them instead. Nothing in package.json points at it.
+ *   3. `apps/*` and `packages/*` unconditionally, because a repo can use a
+ *      workspace tool this does not know about — or none at all — and still be
+ *      a perfectly ordinary Next monorepo.
+ *
+ * Deduplicated, so a directory declared twice is opened once.
  */
 export function workspaceDirs(appDir, pkg) {
-  const declared = Array.isArray(pkg?.workspaces)
-    ? pkg.workspaces
-    : Array.isArray(pkg?.workspaces?.packages)
-      ? pkg.workspaces.packages
-      : [];
+  const patterns = [
+    ...(Array.isArray(pkg?.workspaces)
+      ? pkg.workspaces
+      : Array.isArray(pkg?.workspaces?.packages)
+        ? pkg.workspaces.packages
+        : []),
+    ...pnpmWorkspacePatterns(appDir),
+    // Not a guess at what the repo declared — a place to look when it declared
+    // nothing this understands.
+    "apps/*",
+    "packages/*",
+  ];
 
   const dirs = [];
-  for (const pattern of declared) {
-    if (typeof pattern !== "string" || pattern.includes("..")) continue;
-    if (pattern.endsWith("/*")) {
-      const parent = pattern.slice(0, -2);
+  for (const raw of patterns) {
+    if (typeof raw !== "string") continue;
+    // A trailing slash is legal in these files and would otherwise turn
+    // `packages/*/` into an unmatched glob.
+    const pattern = raw.trim().replace(/\/+$/, "");
+    if (!pattern || pattern.includes("..")) continue;
+
+    // `**` is treated as one level. Deeper nesting exists but is rare, and the
+    // alternative is walking an arbitrary tree on a status poll.
+    const glob = pattern.match(/^(.*)\/\*\*?$/);
+    if (glob) {
       let entries;
       try {
-        entries = readdirSync(join(appDir, parent), { withFileTypes: true });
+        entries = readdirSync(join(appDir, glob[1]), { withFileTypes: true });
       } catch {
-        continue; // Declared but not present — a lockfile-less fresh clone.
+        continue; // Declared but not present — nothing to report about it.
       }
       for (const entry of entries) {
-        if (entry.isDirectory()) dirs.push(`${parent}/${entry.name}`);
+        if (entry.isDirectory()) dirs.push(`${glob[1]}/${entry.name}`);
       }
     } else if (!pattern.includes("*")) {
       dirs.push(pattern);
     }
   }
-  return dirs;
+  return [...new Set(dirs)];
+}
+
+/**
+ * The `packages:` list out of pnpm-workspace.yaml.
+ *
+ * A deliberately minimal parse of the two shapes that file ever has in
+ * practice — a block list, or an inline array — rather than a YAML dependency
+ * in a container that has none. It is allowed to miss: `workspaceDirs` also
+ * looks in the conventional directories, so a file this cannot read costs a
+ * more precise answer, not a deleted repo.
+ */
+export function pnpmWorkspacePatterns(appDir) {
+  let text;
+  try {
+    text = readFileSync(join(appDir, "pnpm-workspace.yaml"), "utf8");
+  } catch {
+    try {
+      text = readFileSync(join(appDir, "pnpm-workspace.yml"), "utf8");
+    } catch {
+      return [];
+    }
+  }
+
+  const inline = text.match(/^packages:\s*\[(.*)\]\s*$/m);
+  if (inline) {
+    return inline[1]
+      .split(",")
+      .map((item) => item.trim().replace(/^["']|["']$/g, ""))
+      .filter(Boolean);
+  }
+
+  const out = [];
+  let inList = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^packages:\s*$/.test(line)) {
+      inList = true;
+      continue;
+    }
+    if (!inList) continue;
+    const item = line.match(/^\s+-\s+(.*?)\s*$/);
+    // Any line that is not an indented list item ends the list — the next
+    // top-level key, or a blank line before one.
+    if (!item) {
+      if (line.trim() === "") continue;
+      break;
+    }
+    out.push(item[1].replace(/^["']|["']$/g, ""));
+  }
+  return out;
 }
 
 /**

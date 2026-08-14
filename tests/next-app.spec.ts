@@ -167,9 +167,55 @@ describe("workspaceDirs", () => {
     ]);
   });
 
+  it("expands /** and tolerates a trailing slash", () => {
+    const [dir, pkg] = repo({ workspaces: ["packages/**", "apps/*/"] }, [
+      "packages/domain",
+      "apps/web",
+    ]);
+    const dirs = workspaceDirs(dir, pkg);
+    expect(dirs).toContain("packages/domain");
+    expect(dirs).toContain("apps/web");
+  });
+
   it("accepts the { packages: [...] } spelling", () => {
     const [dir, pkg] = repo({ workspaces: { packages: ["web"] } });
     expect(workspaceDirs(dir, pkg)).toEqual(["web"]);
+  });
+
+  it("reads pnpm-workspace.yaml, which package.json never points at", () => {
+    // A pnpm monorepo declares nothing in package.json. Missing this does not
+    // mean a worse guess — findNextApp would report "not a Next app" and the
+    // clone would be DELETED.
+    const [dir, pkg] = repo({}, ["apps/web", "libs/ui"]);
+    writeFileSync(
+      join(dir, "pnpm-workspace.yaml"),
+      "packages:\n  - 'apps/*'\n  - \"libs/*\"\n",
+    );
+    const dirs = workspaceDirs(dir, pkg);
+    expect(dirs).toContain("apps/web");
+    expect(dirs).toContain("libs/ui");
+  });
+
+  it("reads the inline-array spelling of pnpm-workspace.yaml", () => {
+    const [dir, pkg] = repo({}, ["libs/ui"]);
+    writeFileSync(join(dir, "pnpm-workspace.yaml"), "packages: ['libs/*']\n");
+    expect(workspaceDirs(dir, pkg)).toContain("libs/ui");
+  });
+
+  it("stops at the end of the pnpm packages list", () => {
+    const [dir, pkg] = repo({}, ["libs/ui"]);
+    writeFileSync(
+      join(dir, "pnpm-workspace.yaml"),
+      "packages:\n  - 'libs/*'\n\nonlyBuiltDependencies:\n  - esbuild\n",
+    );
+    expect(workspaceDirs(dir, pkg)).toEqual(["libs/ui"]);
+  });
+
+  it("looks in apps/ and packages/ even when nothing declares them", () => {
+    // A repo using a workspace tool this does not know, or none at all, is
+    // still an ordinary Next monorepo — and refusing it deletes it.
+    const [dir, pkg] = repo({}, ["apps/web"]);
+    expect(workspaceDirs(dir, pkg)).toEqual(["apps/web"]);
   });
 
   it("ignores a declared workspace directory that is not there", () => {
@@ -183,7 +229,13 @@ describe("workspaceDirs", () => {
     expect(workspaceDirs(dir, pkg)).toEqual(["web"]);
   });
 
-  it("answers empty for a repo with no workspaces at all", () => {
+  it("reports a directory declared twice only once", () => {
+    const [dir, pkg] = repo({ workspaces: ["apps/*"] }, ["apps/web"]);
+    writeFileSync(join(dir, "pnpm-workspace.yaml"), "packages:\n  - 'apps/*'\n");
+    expect(workspaceDirs(dir, pkg)).toEqual(["apps/web"]);
+  });
+
+  it("answers empty for a repo with no workspaces and no conventional dirs", () => {
     const [dir] = repo({});
     expect(workspaceDirs(dir, NEXT_PKG)).toEqual([]);
     expect(workspaceDirs(dir, null)).toEqual([]);
