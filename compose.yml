@@ -136,9 +136,10 @@ services:
       # container running an image built before the file existed must still
       # find it.
       - ./docker/dev-runner.mjs:/usr/local/lib/dev-runner.mjs:ro
-      # Same reasoning one level down: dev-runner.mjs imports this at module
-      # load, so it has to resolve in chat mode too.
+      # Same reasoning one level down: dev-runner.mjs imports these at module
+      # load, so they have to resolve in chat mode too.
       - ./docker/code-server.mjs:/usr/local/lib/code-server.mjs:ro
+      - ./docker/next-app.mjs:/usr/local/lib/next-app.mjs:ro
       - ./docker/mcp:/usr/local/lib/mcp:ro
 
     healthcheck:

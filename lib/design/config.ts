@@ -21,10 +21,11 @@ export const AGENT_DASHBOARD_URL =
  * input's initial value and nothing else re-applies it, so typing over it
  * clones something else with no ceremony.
  *
- * Paired with DEV_APP_PORT in compose.design.yml — that is the port this repo's
- * dev server listens on, and the two only agree because they were set together.
- * Pointing this at a repo whose dev server uses a different port means changing
- * both.
+ * It must be a NEXT.JS repo — the bridge refuses anything else and discards the
+ * clone (docker/next-app.mjs). This particular one serves Next from its own dev
+ * script rather than being started by the runner, which is the one case where
+ * the repo and DEV_APP_PORT (8787) still have to agree on a number; an app the
+ * runner starts itself is handed `--port` and does not care.
  */
 export const DEFAULT_REPO_URL =
   process.env.NEXT_PUBLIC_DESIGN_REPO_URL ??

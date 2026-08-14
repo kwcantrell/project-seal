@@ -3,8 +3,11 @@
  *
  * Owns everything /dashboard/design needs inside the container:
  *
- *   - cloning a git repo into the app dir (a named volume at /workspace/app)
- *   - running that repo's `npm run dev` and watching it come up
+ *   - putting a NEXT.JS APP in the app dir (a named volume at /workspace/app),
+ *     by cloning a git repo or by scaffolding one with create-next-app
+ *   - refusing anything that is not a Next app, so every path downstream can
+ *     rely on that (see requireNextApp, and next-app.mjs for the detection)
+ *   - running its dev server on a port passed as argv, and watching it come up
  *   - a shared log ring buffer the UI polls (clone + install + dev output)
  *   - an L4 TCP forwarder so the dev server is reachable through a published
  *     port even when it binds container-loopback
@@ -14,9 +17,10 @@
  * WHY THE FORWARDERS EXIST: a published Docker port is DNATed to the
  * container's eth0 address, so a process bound to 127.0.0.1 inside the
  * container is unreachable through it (same reason bridge.mjs binds 0.0.0.0).
- * The agent-browser dashboard binds loopback with no bind flag, and an
- * arbitrary repo's dev server may too. Publishing the forwarders instead of
- * the processes makes the upstream bind address stop mattering.
+ * The agent-browser dashboard binds loopback with no bind flag, and a repo with
+ * a custom server may too — `--hostname 0.0.0.0` only binds what `next dev`
+ * itself listens on. Publishing the forwarders instead of the processes makes
+ * the upstream bind address stop mattering.
  *
  * WHY THE DASHBOARD PROXY IS L7, NOT L4: the dashboard is tokenless and
  * exposes /api/exec — remote command execution. The proxy exists to 403 that
@@ -31,13 +35,27 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { createCodeServer } from "./code-server.mjs";
-import { rm } from "node:fs/promises";
+import {
+  createNextAppArgs,
+  devCommandPlan,
+  findNextApp,
+  readPackageJson,
+  SCAFFOLD_DIR,
+} from "./next-app.mjs";
+import { rename, rm } from "node:fs/promises";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect as netConnect, createServer as createNetServer } from "node:net";
 import { join } from "node:path";
 
 /** Clone of a pathological repo should fail loudly, not hold the slot all day. */
 const CLONE_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * Scaffolding gets its own, larger budget: create-next-app fetches a template
+ * AND runs a full npm install, so the clone budget would kill a healthy
+ * scaffold on a slow link partway through writing node_modules.
+ */
+const CREATE_TIMEOUT_MS = 20 * 60_000;
 
 /** How long devStop waits for the process group to actually die. */
 const STOP_TIMEOUT_MS = 5_000;
@@ -169,15 +187,22 @@ export function createDesignRuntime({
   }
 
   /* ------------------------------------------------------------------ */
-  /* Repo: status + clone                                               */
+  /* Repo: status + clone + scaffold                                    */
   /* ------------------------------------------------------------------ */
 
-  // Clone state, kept out-of-band because /repo/clone returns immediately: a
-  // large repo takes minutes, and holding the Next server's fetch open for
-  // the duration would turn every proxy/timeout layer between here and the
-  // browser into a failure mode. The UI polls /repo/status and /dev/logs
-  // instead, exactly as it does for the dev server's install step.
-  const clone = { running: false, error: null };
+  // State for whatever is currently REPLACING the working copy — a clone or a
+  // scaffold. Kept out-of-band because both endpoints return immediately: a
+  // large repo takes minutes (a scaffold's install can take longer still), and
+  // holding the Next server's fetch open for the duration would turn every
+  // proxy/timeout layer between here and the browser into a failure mode. The
+  // UI polls /repo/status and /dev/logs instead, exactly as it does for the dev
+  // server's install step.
+  //
+  // One flag rather than two because the two are mutually exclusive by
+  // construction and every consumer — the poll cadence, the dirty-check skip,
+  // the devStart guard — asks the same question: "is the working copy being
+  // rewritten right now?". `kind` is only ever for wording.
+  const clone = { running: false, error: null, kind: null };
 
   /**
    * Composed status is cached briefly because it is polled, not asked for:
@@ -196,22 +221,41 @@ export function createDesignRuntime({
     repoStatusCache = { until: 0, value: null };
   }
 
+  /** The fields that must never be served from the snapshot. */
+  function liveRepoFields() {
+    return {
+      cloning: clone.running,
+      cloneKind: clone.kind,
+      cloneError: clone.error,
+    };
+  }
+
+  /**
+   * What the working copy declares about Next, and where. Read on every
+   * uncached status rather than remembered from the clone: the agent edits
+   * package.json, and a repo card claiming Next 15 after an upgrade would be
+   * worse than silent.
+   */
+  function nextStatus() {
+    return findNextApp(appDir);
+  }
+
   async function repoStatus() {
     if (Date.now() < repoStatusCache.until && repoStatusCache.value) {
-      // The two volatile fields are answered from live state rather than the
+      // The volatile fields are answered from live state rather than the
       // snapshot, so a clone starting or failing is never up to 3s stale.
-      return { ...repoStatusCache.value, cloning: clone.running, cloneError: clone.error };
+      return { ...repoStatusCache.value, ...liveRepoFields() };
     }
 
     if (!existsSync(join(appDir, ".git"))) {
-      return { cloned: false, cloning: clone.running, cloneError: clone.error };
+      return { cloned: false, ...liveRepoFields() };
     }
 
     // Mid-clone the worktree is being written by git itself: `status
     // --porcelain` would walk a tree that is changing under it, at the fast
     // poll cadence, to report a "dirty" flag that means nothing yet.
     if (clone.running) {
-      return { cloned: true, cloning: true, cloneError: clone.error, dirty: null };
+      return { cloned: true, dirty: null, ...liveRepoFields() };
     }
 
     const [remote, branch, head, porcelain] = await Promise.all([
@@ -242,9 +286,12 @@ export function createDesignRuntime({
       branch: branch || null,
       head: head || null,
       dirty: porcelain === null ? null : porcelain.length > 0,
+      // Cached alongside the git facts: it is one small file read, and it goes
+      // stale on exactly the same events they do.
+      next: nextStatus(),
     };
     repoStatusCache = { until: Date.now() + REPO_STATUS_TTL_MS, value };
-    return { ...value, cloning: clone.running, cloneError: clone.error };
+    return { ...value, ...liveRepoFields() };
   }
 
   /**
@@ -278,22 +325,54 @@ export function createDesignRuntime({
       throw httpError(400, "That does not look like a branch or tag name.");
     }
 
-    if (clone.running) throw httpError(409, "A clone is already in progress.");
+    return beginRepoWork("clone", replace, () => cloneInto(parsed, branchRef));
+  }
 
-    const existing = readdirSync(appDir);
-    if (existing.length > 0 && replace !== true) {
+  /**
+   * Scaffolds a fresh Next app into the working copy. Same contract as
+   * repoClone — validate, start, return immediately — and deliberately the same
+   * state, so the UI's cloning indicator, replace handshake and log drawer all
+   * work with no new plumbing.
+   *
+   * There is nothing to validate: the only input is the replace confirmation,
+   * which beginRepoWork owns.
+   */
+  async function repoCreate({ replace }) {
+    return beginRepoWork("create", replace, createInto);
+  }
+
+  /**
+   * The guards and bookkeeping both entry points share.
+   *
+   * The emptiness pre-check is taken BEFORE the work starts and is only about
+   * consent — "you are about to discard a working copy". The listing that
+   * decides what to delete is taken later, inside emptyAppDir, after everything
+   * writing to the tree has been stopped.
+   */
+  function beginRepoWork(kind, replace, work) {
+    if (clone.running) {
+      throw httpError(
+        409,
+        clone.kind === "create"
+          ? "A new app is already being created."
+          : "A clone is already in progress.",
+      );
+    }
+
+    if (readdirSync(appDir).length > 0 && replace !== true) {
       throw httpError(409, "The working copy is not empty. Pass replace:true to discard it.", {
         requiresReplace: true,
       });
     }
 
     clone.running = true;
+    clone.kind = kind;
     clone.error = null;
     invalidateRepoStatus();
-    doClone(parsed, branchRef)
+    withQuiescedWorkingCopy(kind, work)
       .catch((cause) => {
         clone.error = cause.message;
-        pushLog("clone", `clone failed: ${cause.message}`);
+        pushLog(kind, `${kind === "create" ? "create" : "clone"} failed: ${cause.message}`);
       })
       .finally(() => {
         clone.running = false;
@@ -302,10 +381,14 @@ export function createDesignRuntime({
         invalidateRepoStatus();
       });
 
-    return { started: true, cloning: true };
+    return { started: true, cloning: true, kind };
   }
 
-  async function doClone(parsed, branchRef) {
+  /**
+   * Runs `work` with nothing else writing to the working copy — the preamble
+   * every path that replaces the tree needs, whether it clones or scaffolds.
+   */
+  async function withQuiescedWorkingCopy(kind, work) {
     // A dev server running out of a directory that is about to be emptied is
     // not a state worth reasoning about.
     await devStop();
@@ -328,35 +411,37 @@ export function createDesignRuntime({
     const editorState = codeServer.status().state;
     const editorWasUp = editorState === "running" || editorState === "starting";
     if (editorWasUp) {
-      pushLog("clone", "stopping the editor while the working copy is replaced");
+      pushLog(kind, "stopping the editor while the working copy is replaced");
     }
     await codeServer.stop();
 
     try {
-      await cloneInto(parsed, branchRef);
+      await work();
     } finally {
-      // Restored whether or not the clone succeeded: on failure the directory
+      // Restored whether or not the work succeeded: on failure the directory
       // is empty or partial, and an editor open on it is still the surface the
       // user needs to see what happened.
       if (editorWasUp) codeServer.start();
     }
   }
 
-  async function cloneInto(parsed, branchRef) {
-    pushLog("clone", `cloning ${parsed.toString()}${branchRef ? ` (${branchRef})` : ""}`);
-
-    // The directory is listed HERE, after the stop — not reused from
-    // repoClone's pre-check listing, which is taken before it. A dev server
-    // shutting down writes as it goes (.next/cache, trace files), and a
-    // killed mid-flight install leaves node_modules entries; none of those
-    // paths are in the older listing, so deleting it left them behind and
-    // `git clone -- <url> .` then refused the non-empty directory — an
-    // explicitly confirmed replace failing with the working copy already
-    // half-deleted.
-    //
-    // async rm, not rmSync: a stale node_modules is tens of thousands of
-    // files, and a sync walk would stall every other bridge request —
-    // including the turn stream — for the duration.
+  /**
+   * Empties the working copy, or throws saying what it could not remove.
+   *
+   * The directory is listed HERE, after everything writing to it has been
+   * stopped — not reused from beginRepoWork's pre-check listing, which is taken
+   * before. A dev server shutting down writes as it goes (.next/cache, trace
+   * files), and a killed mid-flight install leaves node_modules entries; none
+   * of those paths are in the older listing, so deleting it left them behind
+   * and `git clone -- <url> .` then refused the non-empty directory — an
+   * explicitly confirmed replace failing with the working copy already
+   * half-deleted.
+   *
+   * async rm, not rmSync: a stale node_modules is tens of thousands of files,
+   * and a sync walk would stall every other bridge request — including the turn
+   * stream — for the duration.
+   */
+  async function emptyAppDir(source) {
     for (const entry of readdirSync(appDir)) {
       await rm(join(appDir, entry), { recursive: true, force: true });
     }
@@ -365,9 +450,46 @@ export function createDesignRuntime({
     if (leftover.length > 0) {
       // Better than letting git report "already exists and is not an empty
       // directory", which says nothing about what is still in there.
-      pushLog("clone", `could not empty the working copy; still present: ${leftover.join(", ")}`);
-      throw httpError(500, "Could not empty the working copy before cloning.");
+      pushLog(source, `could not empty the working copy; still present: ${leftover.join(", ")}`);
+      throw httpError(500, "Could not empty the working copy.");
     }
+  }
+
+  /**
+   * The invariant this surface is built on: what is in the working copy is a
+   * Next.js app. Called on everything that lands a tree there.
+   *
+   * A tree that fails is DISCARDED rather than left for inspection. Keeping it
+   * would mean every later caller — devStart, the repo card, the agent's own
+   * cwd — has to carry a "unless it isn't actually a Next app" branch, which is
+   * the genericity this change removes. Nothing is lost by deleting it: it was
+   * fetched seconds ago from a URL still sitting in the input box.
+   */
+  async function requireNextApp(source) {
+    const pkg = readPackageJson(appDir);
+    const { isNext, version, dir } = findNextApp(appDir);
+    if (isNext) {
+      pushLog(
+        source,
+        `Next.js app detected (next ${version}${dir ? ` in ${dir}/` : ""})`,
+      );
+      return;
+    }
+
+    const why = pkg
+      ? "no `next` dependency in its package.json or any workspace it declares"
+      : "it has no readable package.json";
+    pushLog(source, `discarding the working copy: ${why}`);
+    await emptyAppDir(source);
+    throw httpError(
+      422,
+      `That is not a Next.js app — ${why}. This surface only builds Next.js apps; the working copy has been left empty.`,
+    );
+  }
+
+  async function cloneInto(parsed, branchRef) {
+    pushLog("clone", `cloning ${parsed.toString()}${branchRef ? ` (${branchRef})` : ""}`);
+    await emptyAppDir("clone");
 
     const args = ["clone", "--progress"];
     if (branchRef) args.push("--branch", branchRef);
@@ -404,6 +526,91 @@ export function createDesignRuntime({
       throw httpError(502, "git clone failed — see the logs for git's own message.");
     }
     pushLog("clone", "clone complete");
+
+    // Only knowable now: nothing about a URL says what is in the repo.
+    await requireNextApp("clone");
+  }
+
+  /**
+   * Scaffolds a new Next app in place with create-next-app.
+   *
+   * Run through `npx`, which fetches it from the registry at run time. That
+   * makes the scaffolder THIRD-PARTY CODE running as the agent uid — the same
+   * class of thing as a postinstall script in a cloned repo, arriving one step
+   * earlier — which is why it gets repoChildEnv() rather than childEnv(): a
+   * scaffolder has no use for DESIGN_GIT_TOKEN, and handing a credential to
+   * code that does not need it is free exposure.
+   *
+   * It is pinned to @latest on purpose. A design surface that scaffolds last
+   * year's Next is worse than useless, and the trade is stated in
+   * docker/README.md rather than hidden here.
+   *
+   * It builds in a subdirectory and moves the result up, rather than
+   * scaffolding in place — see SCAFFOLD_DIR in next-app.mjs for the measured
+   * reason (create-next-app tests the writability of the target's PARENT, and
+   * here that is the root-owned /workspace).
+   */
+  async function createInto() {
+    pushLog("create", "creating a new Next.js app with create-next-app");
+    await emptyAppDir("create");
+
+    const args = createNextAppArgs();
+    pushLog("create", `npx ${args.join(" ")}`);
+
+    const code = await new Promise((resolve, reject) => {
+      const child = spawn("npx", args, {
+        cwd: appDir,
+        env: {
+          ...repoChildEnv(),
+          // create-next-app prompts on a TTY and reads stdin regardless; stdin
+          // is /dev/null here, and --yes answers everything. CI=1 additionally
+          // stops the template's own tooling from trying to be interactive.
+          CI: "1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+      });
+      attachOutput(child, "create");
+      const timer = setTimeout(() => {
+        pushLog("create", `create timed out after ${CREATE_TIMEOUT_MS / 60000} minutes — killing`);
+        killGroup(child);
+        reject(httpError(504, "Creating the app timed out."));
+      }, CREATE_TIMEOUT_MS);
+      timer.unref();
+      child.on("error", (cause) => {
+        clearTimeout(timer);
+        reject(httpError(500, `Could not run npx: ${cause.message}`));
+      });
+      child.on("close", (exitCode) => {
+        clearTimeout(timer);
+        resolve(exitCode);
+      });
+    });
+
+    if (code !== 0) {
+      // A partial scaffold is not something to keep: it has no git history to
+      // recover from and would fail the check below anyway, less clearly.
+      await emptyAppDir("create");
+      throw httpError(
+        502,
+        "create-next-app failed — see the logs for its own message.",
+      );
+    }
+
+    // Move the project up into the working copy, which is where everything
+    // else — the install check, the dev command, the agent's cwd — expects it.
+    // Same filesystem, so these are renames rather than copies.
+    const staging = join(appDir, SCAFFOLD_DIR);
+    for (const entry of readdirSync(staging)) {
+      await rename(join(staging, entry), join(appDir, entry));
+    }
+    await rm(staging, { recursive: true, force: true });
+    pushLog("create", "create complete");
+
+    // Belt and braces: this path scaffolds Next by construction, but the check
+    // is what makes "the working copy is a Next app" true for EVERY path into
+    // it rather than for the ones we remembered.
+    await requireNextApp("create");
   }
 
   /* ------------------------------------------------------------------ */
@@ -426,13 +633,18 @@ export function createDesignRuntime({
   // stale and must not touch the current state.
   let devGeneration = 0;
 
+  // How the current dev server was started ("script" | "root-script" |
+  // "binary"). Only the health poll's diagnostic reads it, and only to say the
+  // true thing about why a port might be silent.
+  let devVia = null;
+
   function devStatus() {
     return {
       state: dev.state,
       pid: dev.child?.pid ?? null,
       exitCode: dev.exitCode,
-      // Config, not bookkeeping — it costs nothing to keep correct and it is
-      // the number the "is the dev script honoring PORT?" question is about.
+      // Config, not bookkeeping — it costs nothing to keep correct, and it is
+      // the port `next dev --port` was told to bind.
       port: devPort,
       cloning: clone.running,
     };
@@ -469,12 +681,31 @@ export function createDesignRuntime({
   }
 
   function devStart() {
-    if (clone.running) throw httpError(409, "A clone is in progress.");
+    if (clone.running) {
+      throw httpError(
+        409,
+        clone.kind === "create" ? "The app is still being created." : "A clone is in progress.",
+      );
+    }
     if (dev.state === "installing" || dev.state === "starting" || dev.state === "running") {
       return devStatus(); // Idempotent: the UI can mash the button.
     }
-    if (!existsSync(join(appDir, "package.json"))) {
-      throw httpError(400, "No package.json in the working copy — clone a repo first.");
+
+    // The invariant re-checked at the point of use, not just at the point of
+    // arrival. requireNextApp guarantees what a clone or a scaffold LEAVES
+    // behind; between then and now the agent may have edited package.json, and
+    // the editor's terminal can put anything at all in this directory.
+    if (!readPackageJson(appDir)) {
+      throw httpError(
+        400,
+        "No readable package.json in the working copy — clone or create a Next.js app first.",
+      );
+    }
+    if (!findNextApp(appDir).isNext) {
+      throw httpError(
+        400,
+        "The working copy has no `next` dependency — this surface only runs Next.js apps.",
+      );
     }
 
     const generation = ++devGeneration;
@@ -557,13 +788,34 @@ export function createDesignRuntime({
     }
     if (generation !== devGeneration) return;
 
-    // PORT + HOSTNAME/HOST is the convention: Next, CRA and most Node dev
-    // servers honor it. A repo whose dev script ignores these (vite wants
-    // `--host --port "$PORT"` in its own script) shows up in the logs as
-    // "listening on 3000" while the health poll below never flips to running
-    // — which is exactly the diagnostic the UI's log drawer surfaces.
-    const child = spawn("npm", ["run", "dev"], {
-      cwd: appDir,
+    // Where the port comes from is decided in next-app.mjs; see the ordering
+    // comment there. PORT/HOSTNAME/HOST stay in the environment in every case —
+    // they cost nothing, they are the ONLY lever for a repo that serves Next
+    // from its own process, and a `next dev` given `--port` ignores them.
+    const found = findNextApp(appDir);
+    const plan = devCommandPlan({
+      found,
+      pkg: readPackageJson(appDir),
+      port: devPort,
+      nextBinaryDirs: [found.dir, ""].filter(
+        (dir) =>
+          typeof dir === "string" &&
+          existsSync(join(appDir, dir, "node_modules", ".bin", "next")),
+      ),
+    });
+    if (!plan.via) {
+      // Reached when the install left no `next` binary, or package.json changed
+      // under us since devStart's check. Reporting the reason beats spawning
+      // something that cannot work and blaming the repo.
+      pushLog("dev", `cannot start: ${plan.reason}`);
+      dev.state = "exited";
+      dev.child = null;
+      return;
+    }
+    devVia = plan.via;
+
+    const child = spawn(plan.command, plan.args, {
+      cwd: join(appDir, plan.cwd ?? ""),
       env: {
         ...repoChildEnv(),
         PORT: String(devPort),
@@ -578,7 +830,22 @@ export function createDesignRuntime({
     });
     dev.child = child;
     attachOutput(child, "dev");
-    pushLog("dev", `npm run dev started (pid ${child.pid}, PORT=${devPort})`);
+    // The exact command, because "what did it actually run" is the first
+    // question when a dev server misbehaves — and `via` says whether the repo's
+    // own dev script was used, appended to, or bypassed.
+    pushLog(
+      "dev",
+      `${plan.command} ${plan.args.join(" ")} started in ${plan.cwd || "."} (pid ${child.pid}, via ${plan.via})`,
+    );
+    if (!plan.portOnArgv) {
+      // Said once, up front, rather than only after 30 seconds of silence: this
+      // is the one shape where the port is still a convention the repo has to
+      // honor, and knowing that changes what the next log line means.
+      pushLog(
+        "dev",
+        `this repo's dev script runs its own server, so the port is PORT=${devPort} in the environment rather than a flag — it has to honor it`,
+      );
+    }
 
     child.on("error", (cause) => {
       if (generation !== devGeneration) return;
@@ -621,7 +888,15 @@ export function createDesignRuntime({
         // fired when a 500ms interval happened to land inside it.
         if (Date.now() - lastWarnedAt > 30_000) {
           lastWarnedAt = Date.now();
-          pushLog("dev", `still waiting for something to listen on ${devPort} — is the dev script honoring PORT?`);
+          // The diagnosis differs by how the server was started, and offering
+          // the wrong one costs real time: "is it honoring PORT?" sends someone
+          // to read a dev script that was never given the choice.
+          pushLog(
+            "dev",
+            devVia === "root-script"
+              ? `still waiting for something to listen on ${devPort} — is the dev script honoring PORT?`
+              : `still waiting for Next to listen on ${devPort} — see the output above`,
+          );
         }
       });
     }, 500);
@@ -924,6 +1199,7 @@ export function createDesignRuntime({
   return {
     repoStatus,
     repoClone,
+    repoCreate,
     codeStart: codeServer.start,
     codeStop: codeServer.stop,
     /** Includes the password — the caller must be authenticated. */
@@ -949,9 +1225,10 @@ export function createDesignRuntime({
     },
     /** Non-null while the working copy is being replaced — turns must not run. */
     turnBlockReason() {
-      return clone.running
-        ? "The working copy is being replaced (clone in progress). Try again shortly."
-        : null;
+      if (!clone.running) return null;
+      return clone.kind === "create"
+        ? "The working copy is being replaced (a new app is being created). Try again shortly."
+        : "The working copy is being replaced (clone in progress). Try again shortly.";
     },
     /** Best-effort, synchronous: the process is exiting right after this. */
     shutdown() {

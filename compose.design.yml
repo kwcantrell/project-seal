@@ -1,4 +1,4 @@
-# Design mode: the dashboard as a design surface (/dashboard/design).
+# Design mode: the dashboard as a NEXT.JS design surface (/dashboard/design).
 #
 # Layer over compose.yml AND compose.browser.yml — design mode drives the app
 # with Claude's own Chrome, so it inherits the browser posture (seccomp trade,
@@ -12,24 +12,31 @@
 #     container. /workspace is an empty directory on the container's rootfs
 #     holding only the design-app volume below. The CLI's cwd moves there.
 #
-#   - The design repo is CLONED into a named volume, not bind-mounted from the
-#     host. That is what makes it writable by the agent (uid 1001) without any
-#     host-uid gymnastics, and it means the agent's edits never touch host
-#     files. Work leaves the volume by `git push` (see DESIGN_GIT_TOKEN) or
-#     `docker cp seal-claude:/workspace/app <dest>`.
+#   - The app is CLONED (or scaffolded with create-next-app) into a named
+#     volume, not bind-mounted from the host. That is what makes it writable by
+#     the agent (uid 1001) without any host-uid gymnastics, and it means the
+#     agent's edits never touch host files. Work leaves the volume by `git push`
+#     (see DESIGN_GIT_TOKEN) or `docker cp seal-claude:/workspace/app <dest>`.
 #
-#   - The cloned repo — including any .env* files it carries or the agent
+#   - NEXT.JS ONLY. A clone declaring no `next` dependency — at the root or in a
+#     workspace its root package.json declares — is refused and the working copy
+#     is emptied, so everything downstream can rely on the invariant instead of
+#     branching on it. See docker/next-app.mjs.
+#
+#   - The working copy — including any .env* files it carries or the agent
 #     creates — is FULLY agent-visible and agent-writable. That is the point:
-#     the agent has to run the repo's dev server. Do not clone anything whose
+#     the agent has to run the app's dev server. Do not clone anything whose
 #     secrets you would not hand to the agent. (entrypoint.sh's boot-time env
 #     check scans only $BRIDGE_REPO_DIR = /workspace top-level, deliberately
 #     not recursing into the clone.)
 #
 #   - CLONING A REPO AND PRESSING START RUNS THAT REPO'S CODE, as the agent
 #     uid, with /home/agent (the container's Claude login) readable and the
-#     public internet reachable. That is inherent — `npm run dev` is the
-#     repo's code. The runner denies it DESIGN_GIT_TOKEN, which is the one
-#     credential it has no use for. See docker/README.md.
+#     public internet reachable. That is inherent — `next dev` runs the repo's
+#     own config, middleware and server components. Scaffolding runs
+#     `create-next-app@latest` fetched from the registry, which is the same
+#     trade one step earlier. Both are denied DESIGN_GIT_TOKEN, the one
+#     credential they have no use for. See docker/README.md.
 #
 #   - DESIGN_GIT_TOKEN is deliberately agent-readable (the agent and bridge
 #     share a uid; the agent needs it to push). Use a fine-grained PAT scoped
@@ -50,17 +57,18 @@ services:
       # whenever the cloned repo legitimately carries a .env file.
       BRIDGE_WORK_DIR: /workspace/app
 
-      # The dev server is told PORT=8787 (plus HOSTNAME/HOST=0.0.0.0). The
-      # bridge's own L4 forwarder on 4873 is what gets published — a dev server
-      # that ignores HOSTNAME and binds loopback is still reachable through it,
-      # because the forwarder connects over container-local loopback.
+      # The port the dev server is told to bind. It reaches Next as `--port` on
+      # argv when the runner starts Next itself, and as PORT in the environment
+      # when the repo's own dev script is what runs (see docker/README.md, "the
+      # dev server is bridge-managed"). The bridge's own L4 forwarder on 4873 is
+      # what gets published — a repo with a custom server that binds loopback is
+      # still reachable through it, because the forwarder connects over
+      # container-local loopback.
       #
-      # 8787 rather than the bridge's own 4872 default because it is what the
-      # default repo (see NEXT_PUBLIC_DESIGN_REPO_URL) listens on when PORT is
-      # unset, so its logs, its README and this file agree on one number. Any
-      # dev server that honors PORT is unaffected by the choice; one that
-      # hardcodes its own port needs THIS set to that port, or the forwarder
-      # and the health poll watch a port nothing ever binds.
+      # 8787 because it is what the default repo (see
+      # NEXT_PUBLIC_DESIGN_REPO_URL) listens on: that one serves Next from its
+      # own dev script, so this number and its dev script still have to agree.
+      # A plain Next app is unaffected by the choice — it is handed --port.
       DEV_APP_PORT: "8787"
       DEV_PROXY_PORT: "4873"
 

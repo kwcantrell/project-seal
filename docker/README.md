@@ -195,26 +195,70 @@ ergonomics rather than as a boundary.
 `compose.design.yml` (browser mode is required — the point is watching
 Claude's Chrome drive the app).
 
+**This surface builds Next.js apps and nothing else.** That is a deliberate
+narrowing of what used to be "clone any node repo", and it is what lets the
+runner stop guessing: it knows the dev command, so the port is passed on argv
+rather than hoped for through `PORT`, and the failure that used to dominate this
+feature — the pill stuck on `starting` while the logs said "ready on 3000" —
+cannot happen. `docker/next-app.mjs` holds every decision that follows from
+knowing it is Next, as pure functions, asserted in `tests/next-app.spec.ts`
+without a container.
+
 What changes, and the reasoning:
 
 - **No project-seal code in the container.** This repo's `/workspace` mount and
   its env masks live in `compose.repo.yml`, which chat mode layers and design
   mode does not. In design mode `/workspace` holds exactly one thing: the
   `seal-claude-design-app` volume at `/workspace/app`.
-- **The repo is cloned, not mounted.** The bridge's `POST /repo/clone` (driven
-  from the design page) clones an https URL into the volume, which the agent —
-  whose cwd moves to `/workspace/app` — can write without any host-uid
-  gymnastics. Work leaves via `git push` (with `DESIGN_GIT_TOKEN` wired as a
-  credential helper that reads the environment) or `docker cp`. Removing the
-  volume discards unpushed work, which is why it has an explicit name.
-- **The dev server is bridge-managed.** `POST /dev/start` installs dependencies
-  when needed and runs `npm run dev` with `PORT=$DEV_APP_PORT HOSTNAME=0.0.0.0`
-  (`compose.design.yml` sets 8787, matching the default repo); state,
-  exit codes and a shared log buffer come back over `GET /dev/status` and
-  `GET /dev/logs`. The published port `127.0.0.1:4873` is an L4 splice inside
-  the bridge, so a dev server that ignores `HOSTNAME` and binds loopback is
-  still reachable (published ports are DNATed to eth0 — container-loopback
-  listeners cannot answer them directly).
+- **The app is cloned or scaffolded, never mounted.** Two entry points, both
+  driven from the design page and both replacing the working copy behind the
+  same explicit second click:
+  - `POST /repo/clone` clones an https URL into the volume.
+  - `POST /repo/create` runs `npx create-next-app@latest .` in it.
+
+  The agent's cwd moves to `/workspace/app`, which it can write without any
+  host-uid gymnastics. Work leaves via `git push` (with `DESIGN_GIT_TOKEN` wired
+  as a credential helper that reads the environment) or `docker cp`. Removing
+  the volume discards unpushed work, which is why it has an explicit name.
+  A scaffold arrives as a git repo with an initial commit and **no remote** —
+  `create-next-app` runs `git init` itself and is deliberately not passed
+  `--disable-git`.
+- **A non-Next repo is refused, and discarded.** After a clone (and after a
+  scaffold, for the same reason a belt has braces) the runner looks for `next`
+  in `dependencies` or `devDependencies` — first at the root, then in each
+  workspace the root `package.json` declares. If it is nowhere, the working copy
+  is **emptied** and the page shows why. Keeping the tree would mean every later
+  caller — `devStart`, the repo card, the agent's own cwd — carrying an "unless
+  it isn't really a Next app" branch, which is exactly the genericity being
+  removed. Nothing is lost: the tree was fetched seconds earlier from a URL
+  still sitting in the input box.
+
+  Workspaces are searched rather than the root alone because the repo this was
+  built for (`autologger-2`) keeps its Next app in `web/` behind a root `dev`
+  script — root-only detection would have refused it on the first click. The
+  search is bounded by what the root declares, so it never walks a tree.
+- **The dev server is bridge-managed, and knows it is starting Next.**
+  `POST /dev/start` installs dependencies when needed, then picks one of three
+  shapes — the log line names which, as `via <shape>`:
+  1. `via script` — the `dev` script is a plain `next dev`, so the port is
+     **appended to it**: `npm run dev -- --port $DEV_APP_PORT --hostname
+     0.0.0.0`. The repo's own flags (`--turbopack`, `--webpack`) survive, and a
+     hardcoded `-p 3000` in that script no longer wins.
+  2. `via root-script` — the `dev` script is something else: a Hono or Express
+     bridge that serves Next itself, a workspace runner like `npm run dev -w
+     server`. It runs **untouched**, because appending flags to it would hand
+     them to the wrong command and running `next dev` instead would not be the
+     same application. Here the port is only `PORT` in the environment, the repo
+     has to honor it, and the logs say so up front.
+  3. `via binary` — no usable `dev` script, so `next dev --port …` runs directly
+     in whichever directory has the app, resolving `node_modules/.bin/next`
+     there or at the hoisted root.
+
+  State, exit codes and a shared log buffer come back over `GET /dev/status` and
+  `GET /dev/logs`. The published port `127.0.0.1:4873` is an L4 splice inside the
+  bridge, so a repo whose custom server binds loopback is still reachable
+  (published ports are DNATed to eth0 — container-loopback listeners cannot
+  answer them directly).
 - **The agent-browser dashboard is proxied, never published.** The bundled
   dashboard (`agent-browser dashboard start`, port 4848 in-container) streams
   the live viewport of the session Claude drives — and also exposes an
@@ -262,17 +306,39 @@ Design-mode honest limits, on top of the standing ones below:
   mints a short-lived HMAC the design page passes as a query param, the proxy
   swaps it for a cookie, and everything without the cookie is refused.
 - **Cloning a repo and pressing Start runs that repo's code**, and there is no
-  version of this feature where it does not: `npm run dev` *is* the repo's
-  code, and an install lifecycle script is no different in kind. That code runs
-  as the agent uid, so it can read `/home/agent` — which holds the container's
-  own Claude OAuth login and every chat transcript — and the egress filter
-  permits the public internet. **Treat "clone this URL" as "run this code",
-  because it is.** What the runner does do is deny that code the git PAT
-  (`DESIGN_GIT_TOKEN` is stripped from the install and dev-server environment;
-  `git clone` and the agent's own git keep it). The real fix, if this ever
-  needs to be safe rather than merely honest, is to run the dev server as a
-  second uid that cannot read `/home/agent`; not built.
-- **The cloned repo is fully agent-visible and agent-writable**, its `.env*`
+  version of this feature where it does not: `next dev` runs the repo's own
+  config, middleware and server components, and an install lifecycle script is
+  no different in kind. That code runs as the agent uid, so it can read
+  `/home/agent` — which holds the container's own Claude OAuth login and every
+  chat transcript — and the egress filter permits the public internet. **Treat
+  "clone this URL" as "run this code", because it is.** What the runner does do
+  is deny that code the git PAT (`DESIGN_GIT_TOKEN` is stripped from the
+  install and dev-server environment; `git clone` and the agent's own git keep
+  it). The real fix, if this ever needs to be safe rather than merely honest,
+  is to run the dev server as a second uid that cannot read `/home/agent`; not
+  built.
+- **Scaffolding runs unpinned third-party code, one step earlier.**
+  `create-next-app@latest` is fetched from the registry at press time, on
+  purpose — a design surface that scaffolds last year's Next is worse than
+  useless — so "New Next.js app" is also "run whatever npm serves under that
+  name today", as the agent uid. It is spawned with the same reduced environment
+  as the repo's own code, so it never sees `DESIGN_GIT_TOKEN`. Pin the version
+  in `createNextAppArgs()` if that trade is not one you want.
+- **A monorepo gets ONE preview, and the search picks it.** Detection returns
+  the first workspace declaring `next`, in the order the root `package.json`
+  lists them; a repo with two Next apps therefore previews whichever that is,
+  with no way to say otherwise. Only *declared* workspaces are searched, so an
+  app in an undeclared subdirectory still reads as "not a Next app" and is
+  refused. Both are honest limits of a surface with one dev server and one
+  published port, not oversights.
+- **The install step is still root-only.** `npm ci`/`npm install` run at the top
+  of the working copy, which is right for npm workspaces and wrong for a
+  monorepo whose packages install independently. Nothing detects the latter.
+- **The scaffolder writes its own `AGENTS.md` and `CLAUDE.md`** into the new app
+  (create-next-app's `--agents-md` default). Nothing here adds, edits or
+  removes agent guidance — the working copy's instructions are whatever its
+  authors put there.
+- **The working copy is fully agent-visible and agent-writable**, its `.env*`
   files included — the agent has to run its dev server. Do not point this at a
   repo whose secrets you would not hand to the agent. The boot-time env check
   deliberately scans only `/workspace` top-level for the same reason
@@ -310,7 +376,7 @@ Design-mode honest limits, on top of the standing ones below:
 ## Tests
 
 ```bash
-npm test              # fast, no container: parser replay, slot lifecycle, session derivation, code-server argv
+npm test              # fast, no container: parser replay, slot lifecycle, session derivation, code-server argv, Next detection + dev argv
 npm run test:integration   # needs the sandbox up
 ```
 

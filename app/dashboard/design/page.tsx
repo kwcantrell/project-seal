@@ -10,8 +10,8 @@ import { getCurrentUser } from "@/lib/dal";
 export const metadata: Metadata = { title: "Design" };
 
 /**
- * The design surface: chat with the agent on the left, the repo it is working
- * on rendered live on the right.
+ * The design surface: chat with the agent on the left, the Next.js app it is
+ * working on rendered live on the right.
  *
  * Requires the sandbox in design mode (`npm run design:up`) — the right pane
  * says so itself when it is not. The first split layout in the app, which is
@@ -47,8 +47,8 @@ export default async function DesignPage() {
         </div>
 
         <p className="mt-1 mb-4 text-xs text-foreground/60">
-          Signed in as {user.email}. The agent works in the cloned repo with
-          full tool permissions.
+          Signed in as {user.email}. The agent works in the Next.js app in the
+          working copy, with full tool permissions.
         </p>
 
         <ChatPanel />

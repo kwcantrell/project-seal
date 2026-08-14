@@ -24,7 +24,7 @@ import {
  * The right half of /dashboard/design: repo card, dev-server controls, log
  * drawer, and the preview itself — two iframes behind a tab strip.
  *
- * App = the cloned repo's dev server, reached through the bridge's published
+ * App = the working copy's `next dev`, reached through the bridge's published
  * forwarder, fully interactive. Browser = the agent-browser dashboard's live
  * viewport of the Chrome session Claude drives. Both iframes STAY MOUNTED once
  * created and toggle via `hidden`: remounting the app iframe would reload the
@@ -43,12 +43,24 @@ export type RepoStatus = {
   error?: string;
   cloned?: boolean;
   cloning?: boolean;
+  /** Which kind of work is replacing the working copy, while `cloning`. */
+  cloneKind?: RepoAction | null;
   cloneError?: string | null;
   url?: string | null;
   branch?: string | null;
   head?: string | null;
   dirty?: boolean | null;
+  /**
+   * The working copy's Next declaration, and which directory it is in ("" for
+   * the root, a workspace path otherwise). The bridge refuses to leave a
+   * non-Next tree here, so `isNext: false` means the agent changed package.json
+   * after the fact — worth showing rather than hiding.
+   */
+  next?: { isNext: boolean; version: string | null; dir: string | null };
 };
+
+/** Clone an existing repo, or scaffold a new app. Both replace the working copy. */
+export type RepoAction = "clone" | "create";
 
 export type DevStatus = {
   running: boolean;
@@ -196,7 +208,8 @@ export function PreviewPane() {
     void refresh();
   }
 
-  async function cloneRepo(
+  async function repoAction(
+    action: RepoAction,
     url: string,
     replace: boolean,
   ): Promise<ClonePayload> {
@@ -205,7 +218,11 @@ export function PreviewPane() {
       const response = await fetch("/api/design/repo", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, replace }),
+        // `url` is meaningless to the create arm and the schema rejects it
+        // outright, so it is only sent on the arm that has one.
+        body: JSON.stringify(
+          action === "create" ? { action, replace } : { action, url, replace },
+        ),
       });
       const payload = (await response.json()) as Omit<ClonePayload, "status">;
       void refresh();
@@ -270,7 +287,7 @@ export function PreviewPane() {
         </div>
       </div>
 
-      <RepoCard repo={repo} onClone={cloneRepo} />
+      <RepoCard repo={repo} onAction={repoAction} />
 
       {actionError && (
         <p className="border-b border-red-500/30 bg-red-500/5 px-4 py-2 text-sm text-red-600 dark:text-red-400">
@@ -410,9 +427,19 @@ function AppPlaceholder({
     message =
       "The sandbox is running in chat mode. Restart it with `npm run design:up` to enable the design surface.";
   } else if (repo.cloning) {
-    message = "Cloning the repository… (open Logs to watch)";
+    message =
+      repo.cloneKind === "create"
+        ? "Creating a new Next.js app… (open Logs to watch)"
+        : "Cloning the repository… (open Logs to watch)";
   } else if (!repo.cloned) {
-    message = "Clone a repository above to get started.";
+    message =
+      "Clone a Next.js repository above, or create a new app, to get started.";
+  } else if (repo.next?.isNext === false) {
+    // The bridge never leaves a non-Next tree here, so reaching this means the
+    // working copy changed underneath — the dev server will refuse to start and
+    // this says why before someone presses Start and reads a bare 400.
+    message =
+      "The working copy no longer has a `next` dependency. This surface only runs Next.js apps.";
   } else if (dev?.state === "installing") {
     message = "Installing dependencies… (open Logs to watch)";
   } else if (dev?.state === "starting") {

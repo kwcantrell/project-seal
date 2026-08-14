@@ -309,8 +309,8 @@ const design =
 
 /**
  * Routes for the design runtime, reached only with a valid bridge token —
- * same trust level as /turn, because devStart runs an arbitrary repo's dev
- * script and repoClone rewrites the agent's cwd.
+ * same trust level as /turn, because devStart runs the working copy's own dev
+ * server and repoClone/repoCreate rewrite the agent's cwd.
  */
 async function handleDesign(req, res) {
   const url = new URL(req.url, "http://bridge");
@@ -354,14 +354,17 @@ async function handleDesign(req, res) {
   }
 
   try {
-    if (url.pathname === "/repo/clone") {
+    if (url.pathname === "/repo/clone" || url.pathname === "/repo/create") {
       // Replacing the working copy under a live agent's feet is not a state
-      // anyone can reason about afterwards.
+      // anyone can reason about afterwards. Both endpoints replace it.
+      const creating = url.pathname === "/repo/create";
       if (live !== null) {
-        json(res, 409, { error: "A turn is running. Stop it before cloning." });
+        json(res, 409, {
+          error: `A turn is running. Stop it before ${creating ? "creating a new app" : "cloning"}.`,
+        });
         return;
       }
-      json(res, 200, await design.repoClone(body));
+      json(res, 200, await (creating ? design.repoCreate(body) : design.repoClone(body)));
     } else if (url.pathname === "/dev/start") {
       json(res, 200, design.devStart());
     } else if (url.pathname === "/dev/stop") {

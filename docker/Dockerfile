@@ -107,6 +107,7 @@ RUN mkdir -p /work && chown agent:agent /work
 COPY bridge.mjs /usr/local/lib/bridge.mjs
 COPY dev-runner.mjs /usr/local/lib/dev-runner.mjs
 COPY code-server.mjs /usr/local/lib/code-server.mjs
+COPY next-app.mjs /usr/local/lib/next-app.mjs
 COPY mcp /usr/local/lib/mcp
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh

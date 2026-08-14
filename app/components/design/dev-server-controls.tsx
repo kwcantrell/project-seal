@@ -7,7 +7,7 @@ import { SmallButton } from "@/app/components/design/small-button";
 import type { DevStatus } from "@/app/components/design/preview-pane";
 
 /**
- * Status pill + lifecycle buttons for the cloned repo's dev server.
+ * Status pill + lifecycle buttons for the working copy's Next dev server.
  * Presentational: PreviewPane owns the polling and the POSTs; this renders
  * whatever state arrives and asks for actions by name.
  */

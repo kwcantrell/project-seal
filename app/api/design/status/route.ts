@@ -13,8 +13,8 @@ import { guard } from "@/lib/claude/route-guard";
  * traffic was that duplication. The bridge owns both machines in one module,
  * so it answers both in one hop too.
  *
- * The mutating routes stay separate: /api/design/repo POSTs a clone,
- * /api/design/dev POSTs a lifecycle action.
+ * The mutating routes stay separate: /api/design/repo POSTs a clone or a
+ * create, /api/design/dev POSTs a lifecycle action.
  */
 
 export const runtime = "nodejs";
