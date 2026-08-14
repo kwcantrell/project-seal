@@ -48,19 +48,13 @@ export default async function DashboardPage() {
         <section className="mt-10 border-t border-black/10 pt-8 dark:border-white/15">
           <h2 className="text-sm font-medium">Agent</h2>
           <p className="mt-2 text-sm text-foreground/60">
-            Chat with the Claude CLI running on this server. Restricted to
-            allowlisted accounts.
+            Work on the design surface backed by the Claude CLI running on this
+            server. Restricted to allowlisted accounts.
           </p>
-          <div className="mt-4 flex gap-3">
-            <Link
-              href="/dashboard/chat"
-              className="inline-block rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
-            >
-              Open agent chat
-            </Link>
+          <div className="mt-4">
             <Link
               href="/dashboard/design"
-              className="inline-block rounded-md border border-black/15 px-4 py-2 text-sm font-medium transition-colors hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5"
+              className="inline-block rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
             >
               Open design surface
             </Link>

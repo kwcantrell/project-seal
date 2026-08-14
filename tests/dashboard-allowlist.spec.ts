@@ -6,10 +6,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * none of them move here.
  *
  * What these tests defend is the layer above: a signed-in user who is not on
- * the allowlist used to see "Open agent chat" and "Open design surface" on the
- * dashboard, click through to a fully rendered chat surface, type a message,
- * and only then learn — from a 403 — that none of it was ever for them. The UI
- * advertised a capability the server would refuse.
+ * the allowlist used to see "Open design surface" on the dashboard, click
+ * through to a fully rendered surface, type a message, and only then learn —
+ * from a 403 — that none of it was ever for them. The UI advertised a
+ * capability the server would refuse.
  *
  * These pages are async Server Components, which Vitest cannot render (see
  * `next/dist/docs/01-app/02-guides/testing/vitest.md`). It does not need to:
@@ -96,16 +96,24 @@ beforeEach(() => {
 });
 
 describe("dashboard agent links", () => {
-  it("offers both entry points to an allowlisted user", async () => {
+  it("offers the design surface to an allowlisted user", async () => {
     signedInAs(ALLOWED);
 
     const tree = await DashboardPage();
 
-    expect(textOf(tree)).toContain("Open agent chat");
     expect(textOf(tree)).toContain("Open design surface");
-    expect(hrefsOf(tree)).toEqual(
-      expect.arrayContaining(["/dashboard/chat", "/dashboard/design"]),
-    );
+    expect(hrefsOf(tree)).toContain("/dashboard/design");
+  });
+
+  it("does not advertise the chat surface to anyone", async () => {
+    // The chat surface still exists and still enforces the allowlist itself —
+    // it is just no longer something the dashboard points at.
+    signedInAs(ALLOWED);
+
+    const tree = await DashboardPage();
+
+    expect(textOf(tree)).not.toContain("Open agent chat");
+    expect(hrefsOf(tree)).not.toContain("/dashboard/chat");
   });
 
   it("shows a user who is not on the allowlist nothing to click", async () => {
@@ -114,12 +122,10 @@ describe("dashboard agent links", () => {
     const tree = await DashboardPage();
     const text = textOf(tree);
 
-    expect(text).not.toContain("Open agent chat");
     expect(text).not.toContain("Open design surface");
     // The whole section goes, heading and copy included. A section whose only
     // remaining content explains why it is empty is worse than no section.
     expect(text).not.toContain("Restricted to allowlisted accounts");
-    expect(hrefsOf(tree)).not.toContain("/dashboard/chat");
     expect(hrefsOf(tree)).not.toContain("/dashboard/design");
 
     // The rest of the dashboard is untouched — otherwise this suite would pass
@@ -156,7 +162,7 @@ describe("dashboard agent links", () => {
     // The allowlist itself normalises; this proves the caller does not undo it.
     signedInAs(ALLOWED.toUpperCase());
 
-    expect(textOf(await DashboardPage())).toContain("Open agent chat");
+    expect(textOf(await DashboardPage())).toContain("Open design surface");
   });
 });
 
