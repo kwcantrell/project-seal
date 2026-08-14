@@ -39,7 +39,14 @@ export type ChatEvent =
       sessionId: string;
       at: number;
     }
-  | { type: "block_start"; seq: number; block: number; kind: BlockKind }
+  | {
+      type: "block_start";
+      seq: number;
+      block: number;
+      kind: BlockKind;
+      /** Set when a subagent produced this block. See `Block.nested`. */
+      nested?: boolean;
+    }
   | { type: "text_delta"; seq: number; block: number; text: string }
   /**
    * `thinking` is empty for every model this CLI currently exposes — verified
@@ -167,22 +174,33 @@ export function splitLines(
 
 export type ToolResult = { isError: boolean; content: string };
 
+type BlockBase = {
+  ordinal: number;
+  done: boolean;
+  /**
+   * True for work a **subagent** did, not the agent the user is talking to.
+   *
+   * Measured, not assumed: a delegated turn emits the subagent's blocks as
+   * aggregated `assistant`/`user` frames carrying `parent_tool_use_id`, and
+   * never as stream events. Without this flag those blocks fold into the
+   * transcript indistinguishable from the main agent's own, so a hand-off looks
+   * like the top-level agent ran nineteen tools and then repeated itself.
+   */
+  nested: boolean;
+};
+
 export type Block =
-  | { kind: "text"; ordinal: number; done: boolean; text: string }
-  | {
+  | (BlockBase & { kind: "text"; text: string })
+  | (BlockBase & {
       kind: "thinking";
-      ordinal: number;
-      done: boolean;
       /** Empty in practice — see the note on the `thinking_delta` event. */
       thinking: string;
       /** Running estimate the CLI reports while the block is open. */
       tokens: number;
-    }
-  | { kind: "redacted_thinking"; ordinal: number; done: boolean }
-  | {
+    })
+  | (BlockBase & { kind: "redacted_thinking" })
+  | (BlockBase & {
       kind: "tool_use";
-      ordinal: number;
-      done: boolean;
       /** Null until the aggregated `assistant` frame identifies the block. */
       id: string | null;
       name: string | null;
@@ -191,7 +209,7 @@ export type Block =
       /** Parsed input from the aggregated frame; null while still streaming. */
       input: unknown;
       result: ToolResult | null;
-    };
+    });
 
 export type TurnStatus = "streaming" | "done" | "error" | "aborted";
 
@@ -266,7 +284,10 @@ function foldOne(state: TurnState, event: ChatEvent): TurnState {
       // reset: re-creating it would discard deltas that legitimately arrived
       // first in a reordered transport.
       if (state.blocks.some((b) => b.ordinal === event.block)) return base;
-      return { ...base, blocks: [...state.blocks, newBlock(event.block, event.kind)] };
+      return {
+        ...base,
+        blocks: [...state.blocks, newBlock(event.block, event.kind, event.nested === true)],
+      };
     }
 
     case "text_delta":
@@ -374,19 +395,20 @@ function foldOne(state: TurnState, event: ChatEvent): TurnState {
   }
 }
 
-function newBlock(ordinal: number, kind: BlockKind): Block {
+function newBlock(ordinal: number, kind: BlockKind, nested = false): Block {
   switch (kind) {
     case "text":
-      return { kind: "text", ordinal, done: false, text: "" };
+      return { kind: "text", ordinal, done: false, nested, text: "" };
     case "thinking":
-      return { kind: "thinking", ordinal, done: false, thinking: "", tokens: 0 };
+      return { kind: "thinking", ordinal, done: false, nested, thinking: "", tokens: 0 };
     case "redacted_thinking":
-      return { kind: "redacted_thinking", ordinal, done: false };
+      return { kind: "redacted_thinking", ordinal, done: false, nested };
     case "tool_use":
       return {
         kind: "tool_use",
         ordinal,
         done: false,
+        nested,
         id: null,
         name: null,
         partialJson: "",

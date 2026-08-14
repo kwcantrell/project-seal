@@ -28,13 +28,28 @@ export function TurnView({ turn }: { turn: TurnState }) {
 
   return (
     <div className="space-y-3">
-      {turn.blocks.map((block) => (
-        <BlockView
-          key={block.ordinal}
-          block={block}
-          isActive={active?.ordinal === block.ordinal}
-        />
-      ))}
+      {turn.blocks.map((block) => {
+        const view = (
+          <BlockView block={block} isActive={active?.ordinal === block.ordinal} />
+        );
+
+        // Work a subagent did, under the Agent call that started it. A rail per
+        // block rather than a grouped wrapper: consecutive nested blocks draw a
+        // continuous line with no grouping logic, and an interleaved one would
+        // still be attributed correctly. Without this the hand-off reads as the
+        // main agent running twenty tools and then repeating itself.
+        return block.nested ? (
+          <div
+            key={block.ordinal}
+            title="Run by a subagent"
+            className="border-l-2 border-black/10 pl-3 opacity-70 dark:border-white/15"
+          >
+            {view}
+          </div>
+        ) : (
+          <div key={block.ordinal}>{view}</div>
+        );
+      })}
 
       {turn.status === "streaming" && turn.blocks.length === 0 && (
         // The CLI takes about a second to boot before the first token. Without
@@ -141,6 +156,18 @@ function ThinkingView({
   );
 }
 
+/**
+ * One tool call, collapsed to its title bar.
+ *
+ * A turn can run dozens of tools, and expanded input plus a 2k-character result
+ * for each buries the model's actual answer under machinery. The title bar keeps
+ * what a scroll-back is read for — what ran, whether it wrote, whether it worked
+ * — and the body is one click away.
+ *
+ * Failures open themselves. An error is the thing the reader came for, and
+ * hiding it behind a click makes a broken turn look like a quiet one. A user
+ * toggle overrides that from then on, in either direction.
+ */
 function ToolView({
   block,
   isActive,
@@ -148,15 +175,27 @@ function ToolView({
   block: Extract<Block, { kind: "tool_use" }>;
   isActive: boolean;
 }) {
+  const [open, setOpen] = useState<boolean | null>(null);
   const [expanded, setExpanded] = useState(false);
 
   const result = block.result;
   const status = result ? (result.isError ? "error" : "ok") : isActive ? "running" : "pending";
+  const isOpen = open ?? status === "error";
 
   // Full tool access was a deliberate choice; making it invisible would not be.
   // Anything that writes to disk or runs a command is marked so a scroll-back
   // shows at a glance what the agent actually did.
   const mutating = isMutatingTool(block.name);
+
+  // Ten collapsed rows reading "Bash" are ten rows of nothing. The primary
+  // argument — the command, the path — is what makes the row identifiable, so
+  // the title bar carries it as a single truncated line.
+  //
+  // Before the input parses, that line is the raw partial JSON. Collapsing the
+  // body would otherwise hide the only evidence a long tool call is still
+  // arriving, which is what the ticker below was there for.
+  const summary =
+    block.input !== null ? toolSummary(block.input) : block.partialJson.replace(/\s+/g, " ");
 
   return (
     <div
@@ -164,7 +203,12 @@ function ToolView({
         mutating ? "border-l-2 border-l-amber-500" : ""
       }`}
     >
-      <div className="flex items-center gap-2 px-3 py-2">
+      <button
+        type="button"
+        onClick={() => setOpen(!isOpen)}
+        aria-expanded={isOpen}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left"
+      >
         <StatusDot status={status} />
         <span className="font-mono text-xs font-medium">
           {block.name ?? "tool"}
@@ -174,9 +218,15 @@ function ToolView({
             writes
           </span>
         )}
-      </div>
+        {summary && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground/45">
+            {summary}
+          </span>
+        )}
+        <Chevron open={isOpen} />
+      </button>
 
-      <div className="px-3 pb-2">
+      <div className={`px-3 pb-2 ${isOpen ? "" : "hidden"}`}>
         {block.input !== null ? (
           <pre className="overflow-x-auto rounded bg-black/[0.03] p-2 font-mono text-[11px] whitespace-pre-wrap dark:bg-white/[0.04]">
             {JSON.stringify(block.input, null, 2)}
@@ -221,6 +271,52 @@ function ToolView({
         )}
       </div>
     </div>
+  );
+}
+
+/**
+ * The one field worth showing in a collapsed row, in the order the tools that
+ * matter here name it. Unknown tools fall through to no summary rather than to
+ * a dump of whichever key happened to sort first.
+ */
+const SUMMARY_KEYS = [
+  "command",
+  "file_path",
+  // Before `path`: a Grep/Glob call carries both, and the pattern is what
+  // distinguishes one search from the next — the path is usually just `app`.
+  "pattern",
+  "path",
+  "url",
+  "query",
+  "description",
+  "prompt",
+];
+
+function toolSummary(input: unknown): string {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return "";
+  const record = input as Record<string, unknown>;
+
+  for (const key of SUMMARY_KEYS) {
+    const value = record[key];
+    // Collapsed to one line: the row is a single truncated line of text, and a
+    // multi-line heredoc would otherwise stretch it to the height of the script.
+    if (typeof value === "string" && value.trim()) {
+      return value.trim().replace(/\s+/g, " ");
+    }
+  }
+  return "";
+}
+
+function Chevron({ open }: { open: boolean }) {
+  return (
+    <span
+      aria-hidden
+      className={`ml-auto shrink-0 text-[10px] text-foreground/35 transition-transform ${
+        open ? "rotate-90" : ""
+      }`}
+    >
+      ▶
+    </span>
   );
 }
 

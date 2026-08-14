@@ -4,7 +4,7 @@ import { useCallback, useRef, useState } from "react";
 
 import { usePoll } from "@/app/components/design/hooks";
 import { SmallButton } from "@/app/components/design/small-button";
-import { askClaude } from "@/app/components/design/ask-claude";
+import { askDoctor } from "@/app/components/design/ask-claude";
 import type { DevStatus } from "@/app/components/design/preview-pane";
 
 /**
@@ -762,7 +762,12 @@ function Footer({
   return (
     <p className="mt-3 border-t border-black/10 pt-2 text-[11px] text-foreground/40 dark:border-white/15">
       {ranAt > 0 ? `Last measured ${ago(ranAt)}. ` : ""}
-      {state?.nextMcp.available
+      {/* `nextMcp?`, not just `state?`: refresh() stores whatever body came
+          back regardless of status, and the route's own 502 envelope carries
+          `results` and `flows` but no `nextMcp`. This footer renders on the dev
+          server's status, not on that body, so one timed-out poll with the
+          drawer open would otherwise unmount the tree. */}
+      {state?.nextMcp?.available
         ? "Next.js dev tools are available to the agent (build, type and runtime errors from the dev server)."
         : "This repo’s dev server does not expose Next’s /_next/mcp — it serves Next from its own process — so the agent profiles through the browser only."}
     </p>
@@ -783,12 +788,17 @@ function Note({ children }: { children: React.ReactNode }) {
 /**
  * The loop this whole drawer exists to close: a finding, and one click to put
  * it in front of the agent that can fix it.
+ *
+ * `askDoctor`, not `askClaude`: everything reachable from here is a measurement
+ * of the running app, which is exactly the specialist's job. It arms the
+ * composer's Debug toggle rather than sending — the user still edits, still
+ * sees which agent will answer, and can still turn it off.
  */
 function AskClaude({ prompt, className = "" }: { prompt: string; className?: string }) {
   return (
     <button
       type="button"
-      onClick={() => askClaude(prompt)}
+      onClick={() => askDoctor(prompt)}
       className={`text-[11px] text-foreground/50 underline underline-offset-2 transition-colors hover:text-foreground ${className}`}
     >
       Ask Claude to fix this

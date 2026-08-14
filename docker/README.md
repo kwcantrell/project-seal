@@ -357,12 +357,93 @@ for it on each dev-server start and only registers `next-devtools` with the CLI
 when it answered — rule 2 of the MCP section, applied. The drawer's footer says
 which case a repo is in.
 
-Two things worth turning on in the app itself, which are edits to the user's
+Two things worth turning on in the app itself are edits to the user's
 `next.config` and so belong to the agent on request rather than to this
 plumbing: `experimental.requestInsights` makes Next's `get_request_insights`
 tool return a server-side span timeline (slow renders, fetch cache behaviour),
 and `logging.browserToTerminal` routes the app's own browser console into the
-dev server's output, which is this runner's log buffer.
+dev server's output, which is this runner's log buffer. Both are written up for
+the agent in the `next-diagnostic-config` skill below, including the obligation
+to revert what it enabled.
+
+### The Next.js debugger, and the skills behind it
+
+Tools without method is what the section above left behind: the agent got twelve
+probe descriptions and no order of operations, no reason to prefer
+`inspect_status` over re-measuring, and no instruction to check the number again
+after a fix. Two files close that.
+
+**`docker/agents.mjs`** defines one specialist, `nextjs-doctor`, and is the exact
+shape of `mcp/servers.mjs` — one pure function, evaluated per turn, gated on
+design mode by the same *absent, not degraded* rule. It reaches the CLI as
+`--agents <json>`, and its prompt is short on purpose: what stays is the
+discipline (measure the right page, don't re-measure what is fresh, read the
+app's bundled docs, **re-measure before calling anything fixed**), because the
+depth lives in skills.
+
+**One registration, two entry points.** The CLI merges `--agents` definitions
+into the same registry as file-based ones, and that merged set feeds both the
+Task tool's `subagent_type` list and `--agent`'s main-thread lookup. Verified in
+the container rather than assumed: `--agent nextjs-doctor` resolved a name
+defined only by `--agents`, and a general agent asked to list its subagent types
+returned `nextjs-doctor` among them. So the general agent can hand off *and* the
+user can run a whole turn as the specialist, from one definition.
+
+- The **Debug toggle** in the design composer is the second entry point. It is
+  **sticky** — a debugging conversation is a sequence, and resetting after each
+  send would drop the follow-up back to the general agent mid-investigation. The
+  cost is that a turn can run as the specialist without the user re-choosing it,
+  so each exchange is labelled with who answered.
+- The drawer's **Ask Claude** buttons arm the toggle rather than sending with a
+  hidden flag. Everything reachable from there is a measurement of the running
+  app, which is the specialist's job — and the user still edits, still sees which
+  agent will answer, and can still turn it off.
+
+**The silent-fallback trap, which is why the bridge validates.** The CLI errors
+on an unresolvable `--agent` only when the output format is not `stream-json`
+*and* the session is not resuming. This bridge is always both. So a name that
+does not resolve is **silently ignored**: an ordinary turn runs while the toggle,
+the label and the composer all say "specialist". The bridge therefore checks the
+requested name against what `agentDefinitions()` actually built and answers 400,
+`tests/agents.spec.ts` pins the host's `z.enum` to the container's export, and
+`CLAUDE_CODE_SAFE_MODE` is stripped in `childEnv()` beside the billing variables
+— `--safe-mode` disables plugins *and* user-supplied agents, and inherited it
+would turn this whole feature off invisibly.
+
+**`docker/plugin/`** carries the knowledge as skills, loaded with one
+`--plugin-dir` for the session only. Same posture as `--strict-mcp-config`: an
+explicit set the image owns, never discovered from the working copy — which is
+the user's repo and is emptied by every clone. Skills are namespaced by the
+manifest name, so they are invoked as `seal:<skill>`, and `agents.mjs` writes
+those names into the prompt.
+
+| Skill | What it carries |
+| --- | --- |
+| `nextjs-core` | The map: the `inspect_*` tools grouped by the question each answers, the nine `/_next/mcp` tools **and the condition under which they exist**, the browser, the app's bundled docs, and the five rules that bite. Routes to the rest. |
+| `profile-web-vitals` | Vitals first, then the poor metric picks the next probe. Includes the dev-build caveat: a first hit on a cold route is compilation, not the app. |
+| `profile-react-renders` | The DevTools-hook lifecycle, cold-load vs interaction recordings, how to read a profile, and the usual causes in this stack. |
+| `diagnose-app-errors` | Which error surface sees what — the table that stops people looking for a build error in the browser's console. |
+| `next-diagnostic-config` | The diagnostics that are off by default, and reverting them. |
+
+Because skills are session-wide rather than agent-scoped, the **general** agent
+gets the same map for the price of five description lines — delegation optional.
+Measured, and the more useful half of the design: asked "the home page feels
+slow", the general agent loaded `seal:nextjs-core` and ran the whole
+investigation itself rather than handing off.
+
+**Delegated work is attributed, because otherwise it is not.** A subagent's
+frames arrive as aggregated `assistant`/`user` records carrying
+`parent_tool_use_id`, and never stream — so before this change a hand-off folded
+into the transcript as the main agent running nineteen tools and then repeating
+itself. `normalize.ts` now marks those blocks `nested` and `TurnView` puts them
+behind a rail under the `Agent` call that started them. Attribution rather than
+suppression: the probes a delegated doctor ran *are* the substance of the answer.
+`tests/replay.spec.ts` covers it against frame shapes taken from a real
+delegated run.
+
+`tests/plugin.spec.ts` checks each `SKILL.md` as a file, and that is not
+tidiness: frontmatter the CLI rejects does not fail loudly, the skill is simply
+absent, and the only symptom is an agent that never loads what it was told to.
 
 ### Embedding code-server (three measured facts)
 
@@ -513,4 +594,12 @@ failure.
 - **Bumping `CLAUDE_CODE_VERSION`** in the Dockerfile without re-running the
   parser replay harness is how `normalize.ts` silently starts mis-rendering.
   The pin is 2.1.231 because that is the version its behaviour was
-  characterised against.
+  characterised against. It is also the version whose `--agents` / `--agent` /
+  `--plugin-dir` handling the specialist depends on, including the
+  silent-fallback behaviour documented above.
+- **A turn can run as the specialist without the user choosing it that turn.**
+  The Debug toggle is sticky by design; the mitigation is that every exchange is
+  labelled with who answered, not that the toggle resets.
+- **Delegation is the model's decision.** Registering `nextjs-doctor` makes it
+  available as a subagent; nothing forces the general agent to reach for it. The
+  toggle exists because a description is a suggestion and a flag is not.

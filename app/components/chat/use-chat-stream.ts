@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { DEFAULT_AGENT, type ChatAgent } from "@/lib/claude/agents";
 import type { ChatEvent, TurnState } from "@/lib/claude/events";
 import { emptyTurn, foldEvents, splitLines } from "@/lib/claude/events";
 
@@ -32,6 +33,12 @@ import { emptyTurn, foldEvents, splitLines } from "@/lib/claude/events";
 export type Exchange = {
   id: string;
   prompt: string;
+  /**
+   * Which agent answered. Recorded per exchange rather than read from the
+   * composer, because the Debug toggle is sticky: scrolling back through a
+   * conversation, "who said this" is not answerable from the current toggle.
+   */
+  agent: ChatAgent;
   turn: TurnState;
 };
 
@@ -113,7 +120,7 @@ export function useChatStream() {
   useEffect(() => () => abortRef.current?.abort(), []);
 
   const send = useCallback(
-    async (prompt: string) => {
+    async (prompt: string, { agent = DEFAULT_AGENT }: { agent?: ChatAgent } = {}) => {
       const trimmed = prompt.trim();
       if (!trimmed || isStreaming) return;
 
@@ -133,7 +140,7 @@ export function useChatStream() {
       pendingRef.current = [];
       setExchanges((prev) => [
         ...prev,
-        { id, prompt: trimmed, turn: emptyTurn(id, Date.now()) },
+        { id, prompt: trimmed, agent, turn: emptyTurn(id, Date.now()) },
       ]);
 
       let sawTerminal = false;
@@ -148,6 +155,7 @@ export function useChatStream() {
             prompt: trimmed,
             conversationId: conversationIdRef.current,
             resume: canResumeRef.current,
+            agent,
           }),
           signal: controller.signal,
           // Never follow a redirect. If auth ever regresses to redirecting, the

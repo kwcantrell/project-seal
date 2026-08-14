@@ -1,5 +1,6 @@
 import "server-only";
 
+import type { ChatAgent } from "@/lib/claude/agents";
 import { BRIDGE_TOKEN, BRIDGE_URL, assertRuntimeReady } from "@/lib/claude/config";
 import type { ChatEvent, ErrorScope } from "@/lib/claude/events";
 import { splitLines } from "@/lib/claude/events";
@@ -71,6 +72,12 @@ export type TurnOptions = {
   sessionId: string;
   /** True once a turn has actually succeeded against this session id. */
   resume: boolean;
+  /**
+   * Which agent to run as. The bridge validates this again and 400s on anything
+   * it did not define — see the header of `lib/claude/agents.ts` for why a
+   * wrong value here would otherwise pass unnoticed.
+   */
+  agent: ChatAgent;
   /** For log correlation only; never sent to the client. */
   userId: string;
   /**
@@ -135,12 +142,15 @@ export async function* runTurn(options: TurnOptions): AsyncGenerator<ChatEvent> 
         "X-Bridge-Token": BRIDGE_TOKEN,
       },
       // The bridge owns the CLI's argv entirely. Keeping this payload to the
-      // three things only this side knows means a bug here cannot turn into
-      // "the agent ran with different flags than anyone thinks".
+      // few things only this side knows means a bug here cannot turn into "the
+      // agent ran with different flags than anyone thinks" — which is also why
+      // `agent` is a name from a fixed set rather than anything argv-shaped, and
+      // why the bridge re-checks it instead of trusting this caller.
       body: JSON.stringify({
         prompt: options.prompt,
         sessionId: options.sessionId,
         resume: options.resume,
+        agent: options.agent,
       }),
       signal: controller.signal,
       cache: "no-store",
@@ -409,7 +419,8 @@ export async function* runTurn(options: TurnOptions): AsyncGenerator<ChatEvent> 
 
     console.log(
       `[chat] turn ${turnId} user=${options.userId} session=${normalizer.sessionId()} ` +
-        `ok=${ok} cost=${normalizer.cost()} apiKeySource=${apiKeySource} ms=${elapsed()}`,
+        `agent=${options.agent} ok=${ok} cost=${normalizer.cost()} ` +
+        `apiKeySource=${apiKeySource} ms=${elapsed()}`,
     );
   } finally {
     // Runs on the normal path, on a throw, and — critically — when the consumer

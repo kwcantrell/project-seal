@@ -420,3 +420,69 @@ describe("#9 design mode", { skip: !designMode }, () => {
     );
   });
 });
+
+describe("#10 the specialist agent and its skills", { skip: !designMode }, () => {
+  /**
+   * These are image-build facts, and every failure mode here is silent.
+   *
+   * A missing plugin directory, frontmatter the CLI rejects, or an inherited
+   * CLAUDE_CODE_SAFE_MODE all produce the same symptom: an agent that behaves
+   * exactly like the general one while the toggle, the label and the composer
+   * still say "specialist". Nothing errors. That is why these assert on the
+   * container rather than on the source, which the unit tests already cover.
+   */
+
+  it("ships the skills the prompt tells the agent to load", () => {
+    const listing = inContainer("ls /usr/local/lib/seal-plugin/skills");
+    for (const skill of [
+      "nextjs-core",
+      "profile-web-vitals",
+      "profile-react-renders",
+      "diagnose-app-errors",
+      "next-diagnostic-config",
+    ]) {
+      assert.match(listing, new RegExp(`(^|\\n)${skill}(\\n|$)`), `${skill} is not in the image`);
+    }
+  });
+
+  it("ships a plugin manifest, without which none of them load", () => {
+    const manifest = JSON.parse(
+      inContainer("cat /usr/local/lib/seal-plugin/.claude-plugin/plugin.json"),
+    );
+    // The name is the namespace: skills are invoked as `<name>:<skill>`, and
+    // docker/agents.mjs writes those names into the prompt.
+    assert.equal(manifest.name, "seal");
+  });
+
+  it("defines the specialist for a design-mode turn", () => {
+    const names = inContainer(
+      "ENABLE_DESIGN=1 node -e \"import('/usr/local/lib/agents.mjs')" +
+        ".then(m => console.log(Object.keys(m.agentDefinitions()).join(',')))\"",
+    ).trim();
+    assert.equal(names, "nextjs-doctor");
+  });
+
+  it("defines nothing outside design mode", () => {
+    const names = inContainer(
+      "ENABLE_DESIGN= node -e \"import('/usr/local/lib/agents.mjs')" +
+        ".then(m => console.log(Object.keys(m.agentDefinitions()).length))\"",
+    ).trim();
+    assert.equal(names, "0");
+  });
+
+  it("points PLUGIN_DIR at the directory that actually exists", () => {
+    // Two places name this path — agents.mjs and the Dockerfile COPY. Drift
+    // between them is an agent describing procedures it cannot load.
+    const dir = inContainer(
+      "node -e \"import('/usr/local/lib/agents.mjs').then(m => console.log(m.PLUGIN_DIR))\"",
+    ).trim();
+    inContainer(`test -f ${dir}/.claude-plugin/plugin.json`);
+  });
+
+  it("does not inherit safe mode, which would disable both silently", () => {
+    // `--safe-mode` turns off plugins AND user-supplied agents. The bridge
+    // strips it in childEnv(); this asserts it is not set on the container in
+    // the first place, so the strip never has to be the only line of defence.
+    assert.equal(containerEnvFlag("CLAUDE_CODE_SAFE_MODE"), "");
+  });
+});

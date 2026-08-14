@@ -1,0 +1,5 @@
+{
+  "name": "seal",
+  "version": "1.0.0",
+  "description": "Skills for debugging and profiling the app running on the design surface. Loaded with --plugin-dir for the session only — see docker/README.md and the note at the top of docker/agents.mjs for why this is a plugin directory the container owns rather than files in the working copy."
+}

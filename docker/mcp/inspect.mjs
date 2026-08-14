@@ -37,8 +37,17 @@ import { createInterface } from "node:readline";
 const SOCKET = process.env.SEAL_INSPECT_SOCKET ?? "";
 const TOKEN = process.env.SEAL_INSPECT_TOKEN ?? "";
 
-/** A probe can be slow (axe on a big page); the bridge caps each one itself. */
-const REQUEST_TIMEOUT_MS = 180_000;
+/**
+ * A probe can be slow (axe on a big page); the bridge caps each one itself.
+ *
+ * Deliberately ABOVE that cap — matching the host route's own margin — so the
+ * bridge's "took longer than 180s and was stopped" is what reaches the model.
+ * Set equal to it, this timer fires while the bridge is still serializing the
+ * reply it just produced, and the model is told the socket is unreachable and
+ * the sandbox may not be in design mode: a true timeout reported as a
+ * misconfiguration, which is the wrong thing to go and fix.
+ */
+const REQUEST_TIMEOUT_MS = 200_000;
 
 const PROTOCOL_VERSION = "2025-06-18";
 

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-import type { ChatEvent } from "@/lib/claude/events";
+import type { Block, ChatEvent } from "@/lib/claude/events";
 import { emptyTurn, foldEvents, splitLines } from "@/lib/claude/events";
 import { createNormalizer } from "@/lib/claude/normalize";
 
@@ -216,5 +216,112 @@ describe("foldEvents robustness", () => {
     const tool = folded.blocks.find((b) => b.kind === "tool_use");
     expect(tool?.result).not.toBeNull();
     expect(Object.keys(folded.pendingResults)).toHaveLength(0);
+  });
+});
+
+/**
+ * A delegated turn — the general agent handing work to `nextjs-doctor`.
+ *
+ * The fixture's frame shapes were taken from a real delegated run in the
+ * container, and the thing they establish is easy to get wrong twice: a
+ * subagent's work arrives ONLY as aggregated `assistant`/`user` frames carrying
+ * `parent_tool_use_id`, and never streams. So a reducer that ignores that field
+ * folds the subagent's tool calls in as the main agent's own, and a hand-off
+ * reads as one agent running everything and then repeating itself.
+ */
+describe("delegation", () => {
+  const DELEGATION = fileURLToPath(
+    new URL("./fixtures/turn-with-delegation.ndjson", import.meta.url),
+  );
+
+  const normalizer = createNormalizer();
+  const events: ChatEvent[] = [];
+  let seq = 0;
+  for (const line of readFileSync(DELEGATION, "utf8").trim().split("\n")) {
+    for (const event of normalizer.push(JSON.parse(line))) {
+      events.push({ ...event, seq: seq++ } as ChatEvent);
+    }
+  }
+  const state = foldEvents(emptyTurn("t", 0), events);
+
+  const named = (name: string) =>
+    state.blocks.find(
+      (block): block is Extract<Block, { kind: "tool_use" }> =>
+        block.kind === "tool_use" && block.name === name,
+    );
+
+  it("keeps the delegating call on the main thread", () => {
+    expect(named("Agent")?.nested).toBe(false);
+  });
+
+  it("marks the subagent's tool calls as nested", () => {
+    // Both of them: the skill it loaded and the probe it ran.
+    expect(named("Skill")?.nested).toBe(true);
+    expect(named("mcp__inspect__inspect_vitals")?.nested).toBe(true);
+  });
+
+  it("still shows the subagent's work rather than hiding it", () => {
+    // Attribution, not suppression — the probes it ran are the substance of a
+    // profiling hand-off, and dropping them would leave an opaque Agent card.
+    const nested = state.blocks.filter((b) => b.nested);
+    expect(nested).toHaveLength(2);
+    for (const block of nested) {
+      expect(block.kind).toBe("tool_use");
+      expect(block.done).toBe(true);
+    }
+  });
+
+  it("attaches each result to the call it belongs to, across both levels", () => {
+    expect(named("mcp__inspect__inspect_vitals")?.result?.content).toContain("908");
+    expect(named("Agent")?.result?.content).toContain("good");
+    expect(Object.keys(state.pendingResults)).toHaveLength(0);
+  });
+
+  it("leaves the streamed top-level text unnested", () => {
+    const text = state.blocks.filter((b) => b.kind === "text");
+    expect(text.length).toBeGreaterThan(0);
+    expect(text.every((b) => !b.nested)).toBe(true);
+    expect(text.map((b) => b.text).join(" ")).toContain("908 ms");
+  });
+
+  /**
+   * The synthesize path, reached on the MAIN thread.
+   *
+   * Every assertion above rides on the fixture, where each main-thread tool
+   * call has a `content_block_start` carrying both id and name — so the
+   * aggregated frame finds an ordinal already registered and the synthesize
+   * branch is never taken. That makes them silent about the branch that
+   * actually reads `parent_tool_use_id`, and they passed while it was reading
+   * it wrongly.
+   *
+   * A main-thread call reaches that branch whenever its `content_block_start`
+   * is missing either field, or the stream event was dropped or reordered.
+   * Nothing about it is a hand-off, and the transcript must not put the user's
+   * own agent behind the subagent rail.
+   */
+  it("does not credit a subagent for a main-thread call that never streamed", () => {
+    const solo = createNormalizer();
+    const events = solo
+      .push({
+        type: "assistant",
+        message: {
+          id: "msg_main",
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "toolu_main", name: "Bash", input: { command: "ls" } },
+          ],
+        },
+        // The field the branch turns on: null for the agent the user is
+        // talking to, an id for a subagent.
+        parent_tool_use_id: null,
+        session_id: "11111111-2222-4333-8444-555555555555",
+      })
+      .map((event, index) => ({ ...event, seq: index }) as ChatEvent);
+
+    const folded = foldEvents(emptyTurn("t", 0), events);
+    const tool = folded.blocks.find((b) => b.kind === "tool_use");
+
+    expect(tool?.name).toBe("Bash");
+    expect(tool?.nested).toBe(false);
   });
 });

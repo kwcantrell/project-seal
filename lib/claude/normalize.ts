@@ -116,8 +116,17 @@ export function createNormalizer(): Normalizer {
       case "stream_event":
         return streamEvent(frame.event);
 
+      // `parent_tool_use_id` is set on every frame a SUBAGENT produced, and
+      // null on the agent the user is talking to. Measured on a real delegated
+      // turn: the subagent's work arrives only as aggregated assistant/user
+      // frames — it never streams — so this is the only signal that nineteen
+      // tool calls belong to a hand-off rather than to the main thread.
+      //
+      // Compared against null, not "": `asString` returns null for a missing or
+      // non-string field, so `!== ""` was true for both a real id and no id at
+      // all, and marked every frame nested.
       case "assistant":
-        return assistantFrame(frame.message);
+        return assistantFrame(frame.message, asString(frame.parent_tool_use_id) !== null);
 
       case "user":
         return userFrame(frame.message);
@@ -248,7 +257,7 @@ export function createNormalizer(): Normalizer {
    * The aggregated frame. Used for exactly one thing: a tool call's parsed
    * input. See trap 2 for why text and thinking are ignored here.
    */
-  function assistantFrame(message: unknown): RawChatEvent[] {
+  function assistantFrame(message: unknown, nested = false): RawChatEvent[] {
     if (!isObject(message)) return [];
     const content = message.content;
     if (!Array.isArray(content)) return [];
@@ -273,10 +282,11 @@ export function createNormalizer(): Normalizer {
         // No streaming block opened for this call. Happens for tool use inside
         // a sub-agent, whose frames arrive aggregated only. Synthesize a
         // complete block so the call is still visible rather than silently
-        // missing from the transcript.
+        // missing from the transcript — carrying `nested` so the UI can say
+        // whose call it was instead of crediting it to the main agent.
         ordinal = blockOrdinal++;
         ordinalByToolId.set(id, ordinal);
-        events.push({ type: "block_start", block: ordinal, kind: "tool_use" });
+        events.push({ type: "block_start", block: ordinal, kind: "tool_use", nested });
         events.push({ type: "tool_use", block: ordinal, id, name, input: block.input ?? null });
         events.push({ type: "block_stop", block: ordinal });
         continue;

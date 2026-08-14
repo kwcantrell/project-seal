@@ -155,7 +155,15 @@ services:
       # probe the same way — there is deliberately no second place that decides
       # what agent-browser may be asked to do.
       - ./docker/probes.mjs:/usr/local/lib/probes.mjs:ro
+      # The specialist agent's definition, imported by bridge.mjs at module load
+      # like the rest — so it has to resolve in chat mode too, even though it
+      # returns nothing there.
+      - ./docker/agents.mjs:/usr/local/lib/agents.mjs:ro
       - ./docker/mcp:/usr/local/lib/mcp:ro
+      # Its skills. Mounted for the same reason as the modules above: rewriting a
+      # SKILL.md is the main way this feature gets better, and paying a rebuild
+      # for each edit would stop that happening.
+      - ./docker/plugin:/usr/local/lib/seal-plugin:ro
 
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4870/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

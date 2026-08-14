@@ -109,7 +109,12 @@ COPY dev-runner.mjs /usr/local/lib/dev-runner.mjs
 COPY code-server.mjs /usr/local/lib/code-server.mjs
 COPY next-app.mjs /usr/local/lib/next-app.mjs
 COPY probes.mjs /usr/local/lib/probes.mjs
+COPY agents.mjs /usr/local/lib/agents.mjs
 COPY mcp /usr/local/lib/mcp
+# The specialist's skills, loaded with --plugin-dir for the session only. The
+# path is PLUGIN_DIR in agents.mjs; changing one without the other leaves the
+# agent describing procedures it cannot load.
+COPY plugin /usr/local/lib/seal-plugin
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 

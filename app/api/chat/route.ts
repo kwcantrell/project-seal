@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as z from "zod";
 
+import { CHAT_AGENTS, DEFAULT_AGENT } from "@/lib/claude/agents";
 import { isAgentAllowed, warnAgentDenied } from "@/lib/claude/config";
 import { acquireSlot } from "@/lib/claude/registry";
 import { deriveSessionId } from "@/lib/claude/session";
@@ -51,6 +52,12 @@ const RequestSchema = z.object({
    * work" is state only the client has.
    */
   resume: z.boolean().default(false),
+  /**
+   * Which agent to run this turn as. An enum, not a string: two hops from here
+   * the value becomes `--agent` on a command line, and the bridge — which owns
+   * that command line — checks it again against the definitions it built.
+   */
+  agent: z.enum(CHAT_AGENTS).default(DEFAULT_AGENT),
 });
 
 /**
@@ -131,6 +138,7 @@ export async function POST(request: Request): Promise<Response> {
       // not its own, and needs no state of its own beyond the conversation key.
       sessionId: deriveSessionId(user.id, parsed.data.conversationId),
       resume: parsed.data.resume,
+      agent: parsed.data.agent,
       userId: user.id,
       slot,
     }),

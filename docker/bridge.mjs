@@ -33,6 +33,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, unlinkSync } from "node:fs";
 
 import { mcpServers } from "./mcp/servers.mjs";
+import { agentDefinitions, AGENT_NAMES, PLUGIN_DIR } from "./agents.mjs";
 import { createDesignRuntime } from "./dev-runner.mjs";
 
 /* -------------------------------------------------------------------------- */
@@ -164,6 +165,17 @@ const BILLING_HIJACK_VARS = [
   "CLAUDE_CONFIG_DIR",
 ];
 
+/**
+ * Variables that silently switch off everything this file configures.
+ *
+ * `--safe-mode` (or `CLAUDE_CODE_SAFE_MODE=1`) disables plugins *and*
+ * user-supplied agents — the CLI's own words are "--agents: ignored in safe
+ * mode". Inherited, it would leave the specialist and its skills quietly absent
+ * while every surface still said they were there. Same class of failure as the
+ * billing vars above: invisible in the output.
+ */
+const CUSTOMIZATION_KILL_VARS = ["CLAUDE_CODE_SAFE_MODE"];
+
 /* -------------------------------------------------------------------------- */
 /* CLI invocation                                                             */
 /* -------------------------------------------------------------------------- */
@@ -182,7 +194,7 @@ const BILLING_HIJACK_VARS = [
  * stdin, both because Linux caps a single argument at 128 KiB (MAX_ARG_STRLEN)
  * and because argv is world-readable through /proc/<pid>/cmdline.
  */
-function cliArgs({ sessionId, resume }) {
+function cliArgs({ sessionId, resume, agent = null }) {
   const args = [
     "--print",
     "--output-format",
@@ -211,6 +223,27 @@ function cliArgs({ sessionId, resume }) {
   // project-level MCP config it finds inside the container. What this agent can
   // reach should be decided in docker/mcp/servers.mjs and nowhere else.
   args.push("--strict-mcp-config");
+
+  // Evaluated per turn for the same reason the servers are: the specialist's
+  // prompt says whether Next's own MCP tools are there, and that answer changes
+  // when a dev server restarts.
+  const agents = agentDefinitions({ nextMcpUrl: design?.nextMcpUrl() ?? null });
+  if (Object.keys(agents).length > 0) {
+    args.push("--agents", JSON.stringify(agents));
+
+    // The skills the specialist reads. A plugin directory the image owns, loaded
+    // for this session only — never discovered from the working copy, which is
+    // the user's repo and is emptied by every clone. Same posture as
+    // --strict-mcp-config: what the agent knows is decided in docker/, not by
+    // whatever happens to be checked out.
+    args.push("--plugin-dir", PLUGIN_DIR);
+  }
+
+  // Only when the turn asked for one AND the definition actually exists. The
+  // second half is not belt-and-braces: an unresolvable name is swallowed
+  // silently here, because the CLI errors on one only outside stream-json and
+  // outside --resume, and this process is always both. See agents.mjs.
+  if (agent && agents[agent]) args.push("--agent", agent);
 
   // The repo is mounted read-only; naming it here makes it an allowed root
   // rather than something the agent reaches incidentally.
@@ -256,6 +289,7 @@ const PRIVATE_VARS = [
 function childEnv() {
   const env = { ...process.env };
   for (const name of BILLING_HIJACK_VARS) delete env[name];
+  for (const name of CUSTOMIZATION_KILL_VARS) delete env[name];
   for (const name of PRIVATE_VARS) delete env[name];
   return env;
 }
@@ -905,7 +939,7 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  const { prompt, sessionId, resume } = body ?? {};
+  const { prompt, sessionId, resume, agent } = body ?? {};
   if (typeof prompt !== "string" || prompt.length === 0) {
     live = null;
     json(res, 400, { error: "prompt is required." });
@@ -918,13 +952,35 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  runTurn(req, res, { prompt, sessionId, resume: resume === true });
+  /**
+   * The one thing the host may say about argv, and it is checked here rather
+   * than trusted. Refusing loudly is the whole point: the CLI would accept an
+   * unknown `--agent` in this configuration and run an ordinary turn, so a typo
+   * that reached it would produce a specialist turn that never happened. See
+   * the trap documented in agents.mjs.
+   */
+  let requestedAgent = null;
+  if (agent !== undefined && agent !== null && agent !== "default") {
+    if (typeof agent !== "string" || !AGENT_NAMES.includes(agent)) {
+      live = null;
+      json(res, 400, { error: `Unknown agent. Available: ${AGENT_NAMES.join(", ") || "(none)"}` });
+      return;
+    }
+    if (process.env.ENABLE_DESIGN !== "1") {
+      live = null;
+      json(res, 400, { error: "Specialist agents need design mode." });
+      return;
+    }
+    requestedAgent = agent;
+  }
+
+  runTurn(req, res, { prompt, sessionId, resume: resume === true, agent: requestedAgent });
 });
 
-function runTurn(req, res, { prompt, sessionId, resume }) {
+function runTurn(req, res, { prompt, sessionId, resume, agent = null }) {
   let child;
   try {
-    child = spawn("claude", cliArgs({ sessionId, resume }), {
+    child = spawn("claude", cliArgs({ sessionId, resume, agent }), {
       cwd: WORK_DIR,
       env: childEnv(),
       stdio: ["pipe", "pipe", "pipe"],
@@ -1004,7 +1060,9 @@ function runTurn(req, res, { prompt, sessionId, resume }) {
 
   // 'close', not 'exit': exit can fire before stdout has been fully read.
   child.on("close", (code) => {
-    console.log(`[bridge] turn ${sessionId.slice(0, 8)} exited code=${code}`);
+    console.log(
+      `[bridge] turn ${sessionId.slice(0, 8)} agent=${agent ?? "default"} exited code=${code}`,
+    );
     finish();
   });
 
@@ -1078,6 +1136,15 @@ server.listen(PORT, HOST, async () => {
   // per turn.
   const bootServers = mcpServers({ inspectToken: INSPECT_TOKEN, inspectSocket: INSPECT_SOCKET });
   console.log(`[bridge] mcp servers: ${Object.keys(bootServers).join(", ") || "(none)"}`);
+
+  // Worth saying out loud: safe mode would drop both of these silently, and so
+  // would a plugin directory that failed to copy into the image.
+  const bootAgents = Object.keys(agentDefinitions());
+  console.log(
+    bootAgents.length > 0
+      ? `[bridge] agents: ${bootAgents.join(", ")} (skills from ${PLUGIN_DIR})`
+      : "[bridge] agents: (none)",
+  );
 
   if (inspectServer) {
     // A socket file left by a previous process would make bind fail with

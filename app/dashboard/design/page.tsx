@@ -51,7 +51,9 @@ export default async function DesignPage() {
           working copy, with full tool permissions.
         </p>
 
-        <ChatPanel />
+        {/* Only here, not on /dashboard/chat: the specialist profiles a running
+            dev server, and that surface has none. */}
+        <ChatPanel debugAgent />
       </div>
 
       <PreviewPane />
