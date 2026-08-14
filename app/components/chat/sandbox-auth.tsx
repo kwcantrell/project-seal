@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 
+import { Button, fieldClass } from "@/app/components/design/ui";
+
 /**
  * Signs the sandbox in to an Anthropic account, without a terminal.
  *
@@ -135,7 +137,11 @@ export function SandboxAuth({ onReady }: { onReady?: (ready: boolean) => void })
         <p>
           The agent sandbox is not running. Start it with{" "}
           <code className="font-mono text-xs">npm run sandbox:up</code>, then{" "}
-          <button type="button" onClick={refresh} className="underline underline-offset-4 hover:no-underline">
+          <button
+            type="button"
+            onClick={refresh}
+            className="underline decoration-line-strong underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+          >
             check again
           </button>
           .
@@ -147,20 +153,17 @@ export function SandboxAuth({ onReady }: { onReady?: (ready: boolean) => void })
   return (
     <Panel tone="warn">
       <p className="font-medium">The agent sandbox is not signed in.</p>
-      <p className="mt-1 text-foreground/60">
+      <p className="mt-1 text-muted">
         It uses its own Claude account, separate from anything on this machine.
         Signing in here spends that subscription on every turn.
       </p>
 
       {!url ? (
-        <button
-          type="button"
-          onClick={start}
-          disabled={busy}
-          className="mt-3 rounded-md bg-foreground px-3 py-1.5 text-sm font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
-        >
-          {busy ? "Starting…" : "Sign in"}
-        </button>
+        <div className="mt-3">
+          <Button size="content" variant="primary" disabled={busy} onClick={start}>
+            {busy ? "Starting…" : "Sign in"}
+          </Button>
+        </div>
       ) : (
         <div className="mt-3 space-y-2">
           <p>
@@ -170,11 +173,11 @@ export function SandboxAuth({ onReady }: { onReady?: (ready: boolean) => void })
               // noreferrer alongside noopener: this URL carries a PKCE state
               // parameter and there is no reason to leak it in a Referer.
               rel="noopener noreferrer"
-              className="font-medium underline underline-offset-4 hover:no-underline"
+              className="font-medium underline decoration-line-strong underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
             >
               Open the Anthropic sign-in page ↗
             </a>{" "}
-            <span className="text-foreground/60">
+            <span className="text-muted">
               then paste the code it gives you.
             </span>
           </p>
@@ -192,21 +195,21 @@ export function SandboxAuth({ onReady }: { onReady?: (ready: boolean) => void })
               placeholder="Paste code"
               autoComplete="off"
               spellCheck={false}
-              className="min-w-0 flex-1 rounded-md border border-black/15 bg-transparent px-3 py-1.5 font-mono text-xs outline-none focus:border-foreground/40 dark:border-white/20"
+              className={fieldClass("content", "flex-1 font-mono")}
             />
-            <button
-              type="button"
-              onClick={submit}
+            <Button
+              size="content"
+              variant="primary"
               disabled={busy || !code.trim()}
-              className="rounded-md bg-foreground px-3 py-1.5 text-sm font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+              onClick={submit}
             >
               {busy ? "Checking…" : "Submit"}
-            </button>
+            </Button>
           </div>
         </div>
       )}
 
-      {error && <p className="mt-2 text-red-600 dark:text-red-400">{error}</p>}
+      {error && <p className="mt-2 text-bad">{error}</p>}
     </Panel>
   );
 }
@@ -220,8 +223,8 @@ function Panel({
 }) {
   const colors =
     tone === "error"
-      ? "border-red-500/30 bg-red-500/5"
-      : "border-amber-500/40 bg-amber-500/5";
+      ? "border-bad-line bg-bad-soft"
+      : "border-warn-line bg-warn-soft";
 
   return (
     <div className={`mb-4 rounded-md border px-3 py-2 text-sm ${colors}`}>

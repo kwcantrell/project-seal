@@ -71,11 +71,30 @@ function isElement(node: unknown): node is { props: Record<string, unknown> } {
   return typeof node === "object" && node !== null && "props" in node;
 }
 
+/**
+ * The parts of an element that hold more tree: its children, plus any
+ * element-valued prop.
+ *
+ * A component can take its content through named slots rather than children —
+ * `DesignShell` takes `chat` and `preview`, because they are two peers and
+ * neither is "the" content. Walking `children` alone would report the design
+ * page as empty. Props that are plain strings are deliberately not followed, or
+ * every `className` and `title` would land in the text.
+ */
+function slotsOf(node: { props: Record<string, unknown> }): unknown[] {
+  return Object.entries(node.props)
+    .filter(
+      ([key, value]) =>
+        key === "children" || Array.isArray(value) || isElement(value),
+    )
+    .map(([, value]) => value);
+}
+
 /** Every string leaf of the tree, in order. */
 function textOf(node: unknown): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (Array.isArray(node)) return node.map(textOf).join("");
-  if (isElement(node)) return textOf(node.props.children);
+  if (isElement(node)) return slotsOf(node).map(textOf).join("");
   return "";
 }
 
@@ -83,10 +102,10 @@ function textOf(node: unknown): string {
 function hrefsOf(node: unknown): string[] {
   if (Array.isArray(node)) return node.flatMap(hrefsOf);
   if (!isElement(node)) return [];
-  const children = hrefsOf(node.props.children);
+  const nested = slotsOf(node).flatMap(hrefsOf);
   return typeof node.props.href === "string"
-    ? [node.props.href, ...children]
-    : children;
+    ? [node.props.href, ...nested]
+    : nested;
 }
 
 beforeEach(() => {

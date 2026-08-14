@@ -1,13 +1,12 @@
 "use client";
 
-import { useState } from "react";
-
-import { SmallButton } from "@/app/components/design/small-button";
+import { Button } from "@/app/components/design/ui";
 import {
   canEmbedCodeServer,
   codeServerUrl,
   hostnameOf,
 } from "@/lib/design/config";
+import type { CodeStatus, Lifecycle } from "@/lib/design/types";
 
 /**
  * The Code tab: VS Code (code-server) opened on the cloned repo.
@@ -20,18 +19,6 @@ import {
  * to a frame whose hostname matches the page's. See lib/design/config.ts.
  */
 
-export type CodeStatus = {
-  enabled?: boolean;
-  state?: "idle" | "starting" | "running" | "exited" | "unavailable";
-  reason?: string | null;
-  port?: number;
-  /** False when the sandbox is not reachable at all. */
-  running?: boolean;
-  designMode?: boolean;
-  /** Set when the bridge answered with a status instead of a design payload. */
-  error?: string;
-};
-
 export function CodePanel({
   code,
   visible,
@@ -41,7 +28,7 @@ export function CodePanel({
   code: CodeStatus | null;
   visible: boolean;
   frameKey: number;
-  onAction: (action: "start" | "stop" | "restart") => Promise<void>;
+  onAction: (action: Lifecycle) => Promise<void>;
 }) {
   const url = typeof window === "undefined" ? "" : codeServerUrl(window.location);
   const embeddable = url !== "" && canEmbedCodeServer(window.location.hostname, url);
@@ -91,7 +78,7 @@ function CodeCard({
   url: string;
   pageHost: string;
   embeddable: boolean;
-  onAction: (action: "start" | "stop" | "restart") => Promise<void>;
+  onAction: (action: Lifecycle) => Promise<void>;
 }) {
   const state = code?.state ?? "idle";
   const reason = code?.reason ?? null;
@@ -158,9 +145,9 @@ function CodeCard({
   return (
     <div className="flex h-full items-center justify-center p-8">
       <div className="max-w-md space-y-3 text-center">
-        <p className="text-sm font-medium text-foreground/80">{title}</p>
-        <p className="text-sm text-foreground/50">{detail}</p>
-        <div className="flex items-center justify-center gap-2 pt-1">
+        <p className="text-sm font-medium text-foreground">{title}</p>
+        <p className="text-sm text-muted">{detail}</p>
+        <div className="flex items-center justify-center gap-1.5 pt-1">
           {/* Nothing to press when the sandbox itself is unreachable. */}
           {code?.running === false || code?.error ? null : (
             <Controls
@@ -186,64 +173,26 @@ function Controls({
   state: string;
   enabled?: boolean;
   url: string | null;
-  onAction: (action: "start" | "stop" | "restart") => Promise<void>;
+  onAction: (action: Lifecycle) => Promise<void>;
 }) {
   return (
     <>
       {state !== "starting" && enabled !== false && (
-        <SmallButton onClick={() => void onAction("start")}>Start</SmallButton>
+        <Button variant="primary" onClick={() => void onAction("start")}>
+          Start
+        </Button>
       )}
       {/* Reachable at last: `starting` and `running` previously offered no
           control at all, so a wedged editor could only be recovered by
           restarting the container. */}
       {(state === "running" || state === "starting") && (
-        <SmallButton onClick={() => void onAction("stop")}>Stop</SmallButton>
+        <Button onClick={() => void onAction("stop")}>Stop</Button>
       )}
       {state === "running" && url !== null && (
-        <SmallButton href={url} label="Open the editor in a new tab">
-          Open ↗
-        </SmallButton>
+        <Button href={url} label="Open the editor in a new tab">
+          Open <span aria-hidden>↗</span>
+        </Button>
       )}
     </>
-  );
-}
-
-/**
- * Reveals the editor's password on request.
- *
- * Fetched here rather than carried in the polled status: it is needed once per
- * browser session, and a value that only /api/design/code returns is a value
- * that does not sit in React state for the life of the page.
- */
-export function CodePassword() {
-  const [password, setPassword] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  if (password) {
-    return (
-      <code className="rounded bg-black/5 px-2 py-1 font-mono text-[11px] select-all dark:bg-white/10">
-        {password}
-      </code>
-    );
-  }
-
-  return (
-    <SmallButton
-      onClick={async () => {
-        setError(null);
-        try {
-          const response = await fetch("/api/design/code", { cache: "no-store" });
-          const payload = (await response.json()) as {
-            password?: string | null;
-          };
-          if (payload.password) setPassword(payload.password);
-          else setError("none yet");
-        } catch {
-          setError("failed");
-        }
-      }}
-    >
-      {error ? `Password (${error})` : "Show password"}
-    </SmallButton>
   );
 }

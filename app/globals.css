@@ -1,21 +1,95 @@
 @import "tailwindcss";
 
+/**
+ * The design surface frames somebody else's app inside an iframe, which settles
+ * the palette: the chrome is monochrome, and colour is spent only on the
+ * good/warn/bad triad, where it carries information. An accent hue would
+ * contaminate how the user's own design reads two inches away.
+ *
+ * Every token is named here and flipped in the dark block below, so components
+ * write `bg-surface` / `border-line` / `text-muted` with no `dark:` variant.
+ * That is deliberate: the same ~60 dark: variants had been hand-written across
+ * eight files, and each new one was a chance to pick a slightly different grey.
+ */
 :root {
   --background: #ffffff;
-  --foreground: #171717;
+  --foreground: #14161a;
+
+  /* Raised bands (header, session panel, dock) and the wells inside them. */
+  --surface: #f7f8f9;
+  --sunken: #f1f2f4;
+
+  /* Hairlines between regions, and the heavier border controls carry. */
+  --line: #e5e7ea;
+  --line-strong: #d3d6da;
+
+  /* Three text tones, replacing a six-step opacity ramp. Both clear 4.5:1. */
+  --muted: #5f646b;
+  --faint: #767b82;
+
+  /* The semantic triad: a foreground, a fill, and a border for each. */
+  --good: #047857;
+  --good-soft: #ecfdf5;
+  --good-line: #a7f3d0;
+
+  --warn: #a16207;
+  --warn-soft: #fffbeb;
+  --warn-line: #fde68a;
+
+  --bad: #b91c1c;
+  --bad-soft: #fef2f2;
+  --bad-line: #fecaca;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-sunken: var(--sunken);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --color-good-line: var(--good-line);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-warn-line: var(--warn-line);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-bad-line: var(--bad-line);
+
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+    --background: #0b0c0e;
+    --foreground: #e9eaec;
+
+    --surface: #131518;
+    --sunken: #17191d;
+
+    --line: #24272c;
+    --line-strong: #343840;
+
+    --muted: #9ba1a9;
+    --faint: #767c85;
+
+    --good: #34d399;
+    --good-soft: #0b1f19;
+    --good-line: #1e5245;
+
+    --warn: #fbbf24;
+    --warn-soft: #211a08;
+    --warn-line: #57430f;
+
+    --bad: #f87171;
+    --bad-soft: #1f1011;
+    --bad-line: #5c2626;
   }
 }
 
@@ -23,4 +97,17 @@ body {
   background: var(--background);
   color: var(--foreground);
   font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+}
+
+/* The dock's expand, the split's drag feedback, every hover — all of it is
+   decoration, and none of it is worth motion sickness. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

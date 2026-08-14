@@ -42,7 +42,7 @@ export function TurnView({ turn }: { turn: TurnState }) {
           <div
             key={block.ordinal}
             title="Run by a subagent"
-            className="border-l-2 border-black/10 pl-3 opacity-70 dark:border-white/15"
+            className="border-l-2 border-line pl-3 opacity-70"
           >
             {view}
           </div>
@@ -54,13 +54,13 @@ export function TurnView({ turn }: { turn: TurnState }) {
       {turn.status === "streaming" && turn.blocks.length === 0 && (
         // The CLI takes about a second to boot before the first token. Without
         // something here the UI looks like the click did nothing.
-        <p className="text-sm text-foreground/50">Starting…</p>
+        <p className="text-sm text-muted">Starting…</p>
       )}
 
       {turn.errors.map((error, index) => (
         <p
           key={index}
-          className="rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-sm text-red-600 dark:text-red-400"
+          className="rounded-md border border-bad-line bg-bad-soft px-3 py-2 text-sm text-bad"
         >
           <span className="font-medium">{error.scope}:</span> {error.message}
         </p>
@@ -92,7 +92,7 @@ function BlockView({ block, isActive }: { block: Block; isActive: boolean }) {
 
     case "redacted_thinking":
       return (
-        <p className="text-sm text-foreground/40 italic">
+        <p className="text-sm text-faint italic">
           [redacted thinking]
         </p>
       );
@@ -125,9 +125,9 @@ function ThinkingView({
 
   if (!thinking) {
     return (
-      <p className="flex items-center gap-2 text-xs tracking-wide text-foreground/40 uppercase">
+      <p className="flex items-center gap-2 text-xs tracking-wide text-faint uppercase">
         <span
-          className={`size-1.5 rounded-full bg-foreground/30 ${isActive ? "animate-pulse" : ""}`}
+          className={`size-1.5 rounded-full bg-faint ${isActive ? "animate-pulse" : ""}`}
           aria-hidden
         />
         {label}
@@ -142,13 +142,13 @@ function ThinkingView({
       // expands while the block streams and collapses once it finishes —
       // without fighting the user if they toggle it themselves.
       open={isActive}
-      className="rounded-md border border-black/10 bg-black/[0.02] px-3 py-2 dark:border-white/10 dark:bg-white/[0.03]"
+      className="rounded-md border border-line bg-surface px-3 py-2"
     >
-      <summary className="cursor-pointer text-xs font-medium tracking-wide text-foreground/50 uppercase select-none">
+      <summary className="cursor-pointer text-xs font-medium tracking-wide text-muted uppercase select-none">
         {label}
         {count}
       </summary>
-      <p className="mt-2 text-sm leading-relaxed whitespace-pre-wrap text-foreground/60 italic">
+      <p className="mt-2 text-sm leading-relaxed whitespace-pre-wrap text-muted italic">
         {thinking}
         {isActive && <Caret />}
       </p>
@@ -199,27 +199,27 @@ function ToolView({
 
   return (
     <div
-      className={`rounded-md border border-black/10 bg-black/[0.02] dark:border-white/10 dark:bg-white/[0.03] ${
-        mutating ? "border-l-2 border-l-amber-500" : ""
+      className={`rounded-md border border-line bg-surface ${
+        mutating ? "border-l-2 border-l-warn" : ""
       }`}
     >
       <button
         type="button"
         onClick={() => setOpen(!isOpen)}
         aria-expanded={isOpen}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left"
+        className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-foreground"
       >
         <StatusDot status={status} />
         <span className="font-mono text-xs font-medium">
           {block.name ?? "tool"}
         </span>
         {mutating && (
-          <span className="text-[10px] font-medium tracking-wide text-amber-600 uppercase dark:text-amber-500">
+          <span className="text-xs font-medium tracking-wide text-warn uppercase">
             writes
           </span>
         )}
         {summary && (
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground/45">
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-faint">
             {summary}
           </span>
         )}
@@ -228,7 +228,7 @@ function ToolView({
 
       <div className={`px-3 pb-2 ${isOpen ? "" : "hidden"}`}>
         {block.input !== null ? (
-          <pre className="overflow-x-auto rounded bg-black/[0.03] p-2 font-mono text-[11px] whitespace-pre-wrap dark:bg-white/[0.04]">
+          <pre className="overflow-x-auto rounded bg-sunken p-2 font-mono text-xs whitespace-pre-wrap">
             {JSON.stringify(block.input, null, 2)}
           </pre>
         ) : (
@@ -236,7 +236,7 @@ function ToolView({
           // a ticker rather than a spinner. It is replaced by the pretty-printed
           // form the moment the aggregated frame lands.
           block.partialJson && (
-            <pre className="overflow-x-auto rounded bg-black/[0.03] p-2 font-mono text-[11px] break-all whitespace-pre-wrap text-foreground/50 dark:bg-white/[0.04]">
+            <pre className="overflow-x-auto rounded bg-sunken p-2 font-mono text-xs break-all whitespace-pre-wrap text-muted">
               {block.partialJson}
             </pre>
           )
@@ -244,12 +244,12 @@ function ToolView({
 
         {result && (
           <div className="mt-2">
-            <p className="mb-1 text-[10px] font-medium tracking-wide text-foreground/40 uppercase">
+            <p className="mb-1 text-xs font-medium tracking-wide text-faint uppercase">
               {result.isError ? "error" : "result"}
             </p>
             <pre
-              className={`overflow-x-auto rounded bg-black/[0.03] p-2 font-mono text-[11px] whitespace-pre-wrap dark:bg-white/[0.04] ${
-                result.isError ? "text-red-600 dark:text-red-400" : "text-foreground/60"
+              className={`overflow-x-auto rounded bg-sunken p-2 font-mono text-xs whitespace-pre-wrap ${
+                result.isError ? "text-bad" : "text-muted"
               }`}
             >
               {expanded || result.content.length <= RESULT_PREVIEW_CHARS
@@ -260,7 +260,7 @@ function ToolView({
               <button
                 type="button"
                 onClick={() => setExpanded((value) => !value)}
-                className="mt-1 text-xs text-foreground/50 underline underline-offset-4 hover:no-underline"
+                className="mt-1 text-xs text-muted underline decoration-line-strong underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
               >
                 {expanded
                   ? "Show less"
@@ -311,7 +311,7 @@ function Chevron({ open }: { open: boolean }) {
   return (
     <span
       aria-hidden
-      className={`ml-auto shrink-0 text-[10px] text-foreground/35 transition-transform ${
+      className={`ml-auto shrink-0 text-xs text-faint transition-transform ${
         open ? "rotate-90" : ""
       }`}
     >
@@ -322,10 +322,12 @@ function Chevron({ open }: { open: boolean }) {
 
 function StatusDot({ status }: { status: "running" | "pending" | "ok" | "error" }) {
   const color = {
-    running: "bg-blue-500 animate-pulse",
-    pending: "bg-foreground/30",
-    ok: "bg-green-600 dark:bg-green-500",
-    error: "bg-red-600 dark:bg-red-500",
+    // Monochrome for "in flight": the triad means good/warn/bad, and a tool
+    // that is merely still running is none of those.
+    running: "bg-muted animate-pulse",
+    pending: "bg-faint",
+    ok: "bg-good",
+    error: "bg-bad",
   }[status];
 
   return <span className={`size-1.5 shrink-0 rounded-full ${color}`} aria-hidden />;
@@ -333,7 +335,7 @@ function StatusDot({ status }: { status: "running" | "pending" | "ok" | "error" 
 
 function Caret() {
   return (
-    <span className="ml-0.5 inline-block h-[1em] w-[2px] animate-pulse bg-foreground/60 align-text-bottom" />
+    <span className="ml-0.5 inline-block h-[1em] w-[2px] animate-pulse bg-muted align-text-bottom" />
   );
 }
 
@@ -347,5 +349,5 @@ function Footer({ turn }: { turn: TurnState }) {
 
   if (parts.length === 0) return null;
 
-  return <p className="text-xs text-foreground/40">{parts.join(" · ")}</p>;
+  return <p className="text-xs text-faint">{parts.join(" · ")}</p>;
 }

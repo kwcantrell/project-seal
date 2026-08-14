@@ -6,6 +6,7 @@ import { SandboxAuth } from "@/app/components/chat/sandbox-auth";
 import { TurnView } from "@/app/components/chat/turn-view";
 import { useChatStream } from "@/app/components/chat/use-chat-stream";
 import { onAskClaude } from "@/app/components/design/ask-claude";
+import { Button, Dot, fieldClass } from "@/app/components/design/ui";
 import { DEFAULT_AGENT, NEXTJS_DOCTOR } from "@/lib/claude/agents";
 
 /**
@@ -17,7 +18,15 @@ import { DEFAULT_AGENT, NEXTJS_DOCTOR } from "@/lib/claude/agents";
  * and must not be: see the hook's header for why a transition would defer every
  * token to the end of the turn.
  */
-export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
+export function ChatPanel({
+  debugAgent = false,
+  note,
+}: {
+  debugAgent?: boolean;
+  /** What this agent can reach, shown with the composer rather than above the
+   *  transcript — it describes the message you are about to send. */
+  note?: string;
+}) {
   const { exchanges, isStreaming, error, send, stop, reset } = useChatStream();
   const [draft, setDraft] = useState("");
 
@@ -25,7 +34,7 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
    * Run the turn as the Next.js specialist.
    *
    * Only offered where there is a running app to profile — this panel is also
-   * mounted on /dashboard/chat, which has no dev server and no Inspect drawer.
+   * mounted on /dashboard/chat, which has no dev server and no instrument dock.
    *
    * **Sticky, not one-shot.** A debugging conversation is a sequence: "why is
    * this slow", then "fix the second one too". Resetting after every send would
@@ -48,7 +57,7 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
   const pinnedRef = useRef(true);
   const draftRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // The design surface's Inspect drawer hands findings over here — an
+  // The design surface's instrument dock hands findings over here — an
   // accessibility violation, a console error, a render profile — as a prompt to
   // edit and send. The two panes are siblings under a server component with no
   // shared client state, so a DOM event is the whole mechanism; see
@@ -63,7 +72,9 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
   useEffect(
     () =>
       onAskClaude(({ prompt, agent: requested }) => {
-        setDraft((existing) => (existing.trim() ? `${existing.trimEnd()}\n\n${prompt}` : prompt));
+        setDraft((existing) =>
+          existing.trim() ? `${existing.trimEnd()}\n\n${prompt}` : prompt,
+        );
         if (requested === NEXTJS_DOCTOR) setDebug(true);
         draftRef.current?.focus();
       }),
@@ -81,7 +92,8 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
   function handleScroll() {
     const element = scrollRef.current;
     if (!element) return;
-    const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
+    const distance =
+      element.scrollHeight - element.scrollTop - element.clientHeight;
     pinnedRef.current = distance < 80;
   }
 
@@ -100,23 +112,22 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
         className="min-h-0 flex-1 space-y-8 overflow-y-auto pb-6"
       >
         {exchanges.length === 0 && (
-          <p className="text-sm text-foreground/50">
+          <p className="max-w-prose text-sm text-muted">
             Messages run the Claude CLI in an isolated container with full tool
-            access. It works in{" "}
-            <code className="font-mono text-xs">/work</code> and can read this
-            repo read-only — nothing else on this machine.
+            access. It can read this repo read-only — nothing else on this
+            machine.
           </p>
         )}
 
         {exchanges.map((exchange) => (
           <div key={exchange.id} className="space-y-3">
-            <p className="rounded-md bg-black/[0.04] px-3 py-2 text-sm whitespace-pre-wrap dark:bg-white/[0.06]">
+            <p className="rounded-md bg-surface px-3 py-2 text-sm whitespace-pre-wrap">
               {exchange.prompt}
             </p>
             {/* The toggle is sticky, so which agent answered is not something
                 the current toggle state can be trusted to say later. */}
             {exchange.agent === NEXTJS_DOCTOR && (
-              <p className="text-xs text-foreground/45">
+              <p className="text-xs text-faint">
                 Answered by the Next.js debugger
               </p>
             )}
@@ -129,12 +140,14 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
       <SandboxAuth onReady={handleReady} />
 
       {error && (
-        <p className="mb-3 rounded-md border border-red-500/30 bg-red-500/5 px-3 py-2 text-sm text-red-600 dark:text-red-400">
+        <p className="mb-3 shrink-0 rounded-md border border-bad-line bg-bad-soft px-3 py-2 text-sm text-bad">
           {error}
         </p>
       )}
 
-      <div className="border-t border-black/10 pt-4 dark:border-white/15">
+      <div className="shrink-0 border-t border-line pt-4">
+        {note && <p className="mb-3 max-w-prose text-xs text-faint">{note}</p>}
+
         <textarea
           ref={draftRef}
           value={draft}
@@ -149,9 +162,11 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
           }}
           rows={3}
           placeholder={
-            blocked ? "Sign the sandbox in first…" : "Ask the agent to do something…"
+            blocked
+              ? "Sign the sandbox in first…"
+              : "Ask the agent to do something…"
           }
-          className="min-h-[4.5rem] w-full resize-y rounded-md border border-black/15 bg-transparent px-3 py-2 text-sm outline-none placeholder:text-foreground/40 focus:border-foreground/40 dark:border-white/20"
+          className={fieldClass("content", "min-h-[4.5rem] w-full resize-y")}
         />
 
         {/* Under the box, not beside it: the composer resizes vertically, and a
@@ -167,18 +182,13 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
                   ? "This turn runs as the Next.js debugger: it profiles the running app before answering."
                   : "Run turns as the Next.js debugger — measures the live app (vitals, renders, errors) before answering."
               }
-              className={`mr-auto rounded-md border px-3 py-2 text-sm font-medium transition-colors ${
+              className={`mr-auto inline-flex h-9 items-center gap-2 rounded-md border px-4 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground ${
                 debug
-                  ? "border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                  : "border-black/15 text-foreground/60 hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5"
+                  ? "border-warn-line bg-warn-soft text-warn"
+                  : "border-line-strong text-muted hover:bg-surface hover:text-foreground"
               }`}
             >
-              <span
-                aria-hidden
-                className={`mr-2 inline-block size-1.5 rounded-full align-middle ${
-                  debug ? "bg-amber-500" : "bg-foreground/25"
-                }`}
-              />
+              <Dot tone={debug ? "needs-improvement" : null} />
               Debug
             </button>
           )}
@@ -187,37 +197,33 @@ export function ChatPanel({ debugAgent = false }: { debugAgent?: boolean }) {
             // Replaces Send from the moment the request goes out, not from the
             // first token — the CLI takes about a second to boot, and a turn that
             // cannot be cancelled during that second is a turn that feels stuck.
-            <button
-              type="button"
-              onClick={stop}
-              className="rounded-md border border-black/15 px-4 py-2 text-sm font-medium transition-colors hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5"
-            >
+            <Button size="content" onClick={stop}>
               Stop
-            </button>
+            </Button>
           ) : (
-            <button
-              type="button"
-              onClick={handleSubmit}
+            <Button
+              size="content"
+              variant="primary"
               disabled={!draft.trim() || blocked}
-              className="rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+              onClick={handleSubmit}
             >
               Send
-            </button>
+            </Button>
           )}
         </div>
       </div>
 
-      <div className="mt-3 flex items-center justify-between text-xs text-foreground/40">
-        <span>
+      <div className="mt-3 flex shrink-0 items-center justify-between gap-4 text-xs text-faint">
+        <span className="min-w-0 truncate">
           {debugAgent && debug
-            ? "Next.js debugger · it will measure the running app before answering"
+            ? "Next.js debugger · measures the running app before answering"
             : "Enter to send · Shift+Enter for a new line"}
         </span>
         {exchanges.length > 0 && !isStreaming && (
           <button
             type="button"
             onClick={reset}
-            className="underline underline-offset-4 hover:no-underline"
+            className="shrink-0 underline decoration-line-strong underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
           >
             New conversation
           </button>

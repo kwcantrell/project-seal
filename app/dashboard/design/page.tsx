@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 
 import { ChatPanel } from "@/app/components/chat/chat-panel";
 import { PreviewPane } from "@/app/components/design/preview-pane";
+import { DesignShell } from "@/app/components/design/shell";
 import { isAgentAllowed, warnAgentDenied } from "@/lib/allowlist";
 import { getCurrentUser } from "@/lib/dal";
 
@@ -34,29 +35,36 @@ export default async function DesignPage() {
   }
 
   return (
-    <main className="flex h-dvh w-full">
-      <div className="flex w-[28rem] shrink-0 flex-col border-r border-black/10 px-4 py-6 dark:border-white/15">
-        <div className="flex items-baseline justify-between gap-4">
-          <h1 className="text-xl font-semibold tracking-tight">Design</h1>
-          <Link
-            href="/dashboard"
-            className="text-sm text-foreground/60 underline underline-offset-4 hover:no-underline"
-          >
-            Dashboard
-          </Link>
-        </div>
+    <DesignShell
+      chat={
+        <>
+          <div className="flex shrink-0 items-baseline justify-between gap-4">
+            <h1 className="text-sm font-medium tracking-tight">Design</h1>
+            <Link
+              href="/dashboard"
+              className="text-xs text-muted underline decoration-line-strong underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+            >
+              Dashboard
+            </Link>
+          </div>
+          <p className="mt-1 mb-5 shrink-0 truncate text-xs text-faint">
+            Signed in as {user.email}
+          </p>
 
-        <p className="mt-1 mb-4 text-xs text-foreground/60">
-          Signed in as {user.email}. The agent works in the Next.js app in the
-          working copy, with full tool permissions.
-        </p>
+          {/* `debugAgent` only here, not on /dashboard/chat: the specialist
+              profiles a running dev server, and that surface has none.
 
-        {/* Only here, not on /dashboard/chat: the specialist profiles a running
-            dev server, and that surface has none. */}
-        <ChatPanel debugAgent />
-      </div>
-
-      <PreviewPane />
-    </main>
+              `note` is the other half of what used to be one paragraph up here
+              — what the agent can reach is a fact about the message you are
+              about to send, so it sits with the box you send it from rather
+              than three inches above the transcript. */}
+          <ChatPanel
+            debugAgent
+            note="The agent works in the Next.js app in the working copy, with full tool permissions."
+          />
+        </>
+      }
+      preview={<PreviewPane />}
+    />
   );
 }
