@@ -38,7 +38,17 @@ export async function GET(): Promise<Response> {
     repo: { cloned: false, ...(repo ?? {}), running, designMode, error },
     dev: { state: "idle", ...(dev ?? {}), running, designMode, error },
     // Never carries the password — that is /api/design/code, fetched on
-    // request rather than polled.
-    code: { enabled: false, state: "idle", ...(code ?? {}), running, designMode },
+    // request rather than polled. `error` rides along like the other two
+    // halves: without it a stopped container is indistinguishable from
+    // ENABLE_CODE_SERVER=0, and the tab confidently tells you to set a
+    // variable that is very likely already set.
+    code: {
+      enabled: false,
+      state: "idle",
+      ...(code ?? {}),
+      running,
+      designMode,
+      error,
+    },
   });
 }

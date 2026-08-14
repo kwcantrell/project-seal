@@ -294,6 +294,13 @@ Design-mode honest limits, on top of the standing ones below:
   cloned repo's environments (`PRIVATE_VARS` in `bridge.mjs`), which is
   blast-radius reduction, not a boundary — `/proc/<pid>/environ` is readable at
   the same uid.
+- **The editor's terminal gets `DESIGN_GIT_TOKEN`,** unlike the dev server and
+  the install step, which are denied it. That asymmetry is deliberate: those
+  two are the *repo's* code running unattended and have no reason to push,
+  while the editor's terminal is a **human's** shell — the direct equivalent of
+  the agent's own, which keeps the token for the same reason. Anyone who can
+  open that terminal can push anywhere the PAT allows, which is one more reason
+  to scope it to the repos being designed on.
 - **Mode switches break `--resume`.** CLI transcripts are cwd-scoped, so
   conversations started in `/work` (chat mode) cannot resume from
   `/workspace/app`, and conversations survive repo *switches* while

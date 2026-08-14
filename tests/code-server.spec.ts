@@ -421,4 +421,16 @@ describe("hostnameOf", () => {
     expect(hostnameOf("not a url")).toBeNull();
     expect(hostnameOf("")).toBeNull();
   });
+
+  it("rejects a scheme-less host:port even when it parses", () => {
+    // The nastier half of the same mistake, and the reason "does new URL()
+    // throw?" is the wrong question: a host starting with a LETTER makes a
+    // valid scheme, so `localhost:4874` parses happily as protocol
+    // "localhost:" with an EMPTY hostname. Only the digit-leading spelling
+    // throws — which is the only one the first version of this test covered,
+    // so the empty string sailed through as if it were a hostname and the
+    // card rendered "the editor is on ." with a dead link.
+    expect(hostnameOf("localhost:4874")).toBeNull();
+    expect(hostnameOf("box.example:4874")).toBeNull();
+  });
 });

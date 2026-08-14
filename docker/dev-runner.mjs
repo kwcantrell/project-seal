@@ -318,11 +318,19 @@ export function createDesignRuntime({
     // half-deleted — the exact failure the dev-server stop above exists to
     // prevent. stop() resolves only once the process is gone, so this is a
     // real barrier rather than a signal.
-    const editorWasRunning = codeServer.status().state === "running";
-    if (editorWasRunning) {
+    // `starting` counts, and missing it was a real hole: with
+    // ENABLE_CODE_SERVER=1 the editor starts at bridge boot and its health
+    // window is up to 90 seconds, so a clone arriving in that window saw
+    // "not running", skipped the stop, and let code-server come up ON A TREE
+    // BEING DELETED — after which it was never restarted either, because it
+    // had not been recorded as up. Anything that is not a terminal state gets
+    // stopped, and stop() is a no-op when there is no child.
+    const editorState = codeServer.status().state;
+    const editorWasUp = editorState === "running" || editorState === "starting";
+    if (editorWasUp) {
       pushLog("clone", "stopping the editor while the working copy is replaced");
-      await codeServer.stop();
     }
+    await codeServer.stop();
 
     try {
       await cloneInto(parsed, branchRef);
@@ -330,7 +338,7 @@ export function createDesignRuntime({
       // Restored whether or not the clone succeeded: on failure the directory
       // is empty or partial, and an editor open on it is still the surface the
       // user needs to see what happened.
-      if (editorWasRunning) codeServer.start();
+      if (editorWasUp) codeServer.start();
     }
   }
 
@@ -894,6 +902,15 @@ export function createDesignRuntime({
     trustedOrigins: code.trustedOrigins ?? [],
     binary: code.binary,
     pushLog,
+    // childEnv, NOT repoChildEnv — deliberately, and the difference is the git
+    // PAT. repoChildEnv exists to keep DESIGN_GIT_TOKEN away from code this
+    // runner starts ON THE REPO'S BEHALF: an install lifecycle script and a
+    // dev server never need to push, so handing them a credential is free
+    // exposure. The editor's terminal is the opposite case — it is a HUMAN's
+    // shell, the direct equivalent of the agent's own (which keeps the token
+    // for exactly this reason), and `git push` from it is a thing people will
+    // reasonably expect to work. Stripping it here would buy nothing anyway:
+    // that terminal can read /proc/<bridge>/environ at the same uid.
     childEnv,
     killGroup,
   });

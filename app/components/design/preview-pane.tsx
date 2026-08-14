@@ -185,7 +185,10 @@ export function PreviewPane() {
       if (!response.ok) {
         setActionError(payload.error ?? `Could not ${action} the editor.`);
       } else {
-        setCode(payload);
+        // The reachability flags come from the polled status, not from this
+        // response — dropping them would make the card claim the sandbox is
+        // down the moment someone pressed a button that just worked.
+        setCode({ ...payload, running: true, designMode: true });
       }
     } catch {
       setActionError("Could not reach the server.");

@@ -81,7 +81,13 @@ export function canEmbedCodeServer(
  */
 export function hostnameOf(url: string): string | null {
   try {
-    return new URL(url).hostname;
+    // The empty check is the load-bearing half, not the catch. A host that
+    // starts with a LETTER makes a valid scheme, so `localhost:4874` parses
+    // without complaint as protocol "localhost:" with no hostname at all —
+    // only the digit-leading spelling (`127.0.0.1:4874`) actually throws.
+    // Asking "did it throw?" therefore lets exactly half of the scheme-less
+    // mistake through, as an empty string that reads like a hostname.
+    return new URL(url).hostname || null;
   } catch {
     return null;
   }

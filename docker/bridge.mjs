@@ -370,6 +370,18 @@ async function handleDesign(req, res) {
       // Recovery path, and the reason it exists: the binary is installed into
       // a volume while the container is already running, so "install it, then
       // press Start" must work without a restart.
+      //
+      // Refused mid-clone for the same reason doClone stops the editor: the
+      // working copy is the editor's cwd and opened folder, and starting one
+      // onto a directory being emptied is the exact race that stop exists to
+      // prevent. Without this, pressing Start during a replace reintroduced
+      // it — and the clone's own restore then did nothing, because start() is
+      // idempotent and would see the editor already coming up.
+      const busy = design.turnBlockReason();
+      if (busy) {
+        json(res, 409, { error: busy });
+        return;
+      }
       json(res, 200, design.codeStart());
     } else if (url.pathname === "/code/stop") {
       // Awaited: it resolves when the process is actually gone, which is what

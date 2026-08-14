@@ -25,6 +25,11 @@ export type CodeStatus = {
   state?: "idle" | "starting" | "running" | "exited" | "unavailable";
   reason?: string | null;
   port?: number;
+  /** False when the sandbox is not reachable at all. */
+  running?: boolean;
+  designMode?: boolean;
+  /** Set when the bridge answered with a status instead of a design payload. */
+  error?: string;
 };
 
 export function CodePanel({
@@ -98,7 +103,21 @@ function CodeCard({
   let title: string;
   let detail: string;
 
-  if (code?.enabled === false) {
+  if (code && code.running === false) {
+    // BEFORE the enabled check, because a sandbox that is not answering
+    // reports no `code` half at all, which defaults to enabled:false — so the
+    // old order told people to set a variable that was very likely already
+    // set, while the container was simply down.
+    title = "The sandbox is not running";
+    detail = "Start it with `npm run design:up`.";
+  } else if (code?.error) {
+    title = "The sandbox answered with an error";
+    detail = `${code.error} Check \`npm run design:logs\`.`;
+  } else if (code?.designMode === false) {
+    title = "The sandbox is running in chat mode";
+    detail =
+      "Restart it with `npm run design:up` to enable the design surface, including this editor.";
+  } else if (code?.enabled === false) {
     title = "The editor is turned off";
     detail =
       "Set ENABLE_CODE_SERVER=1 in .env.local and restart with `npm run design:up`. It is off by default because the editor's integrated terminal is an unrestricted shell in the sandbox.";
@@ -142,23 +161,50 @@ function CodeCard({
         <p className="text-sm font-medium text-foreground/80">{title}</p>
         <p className="text-sm text-foreground/50">{detail}</p>
         <div className="flex items-center justify-center gap-2 pt-1">
-          {state !== "starting" && code?.enabled !== false && (
-            <SmallButton onClick={() => void onAction("start")}>Start</SmallButton>
-          )}
-          {/* Reachable at last: `starting` and `running` previously offered no
-              control at all, so a wedged editor could only be recovered by
-              restarting the container. */}
-          {(state === "running" || state === "starting") && (
-            <SmallButton onClick={() => void onAction("stop")}>Stop</SmallButton>
-          )}
-          {state === "running" && editorHost !== null && (
-            <SmallButton href={url} label="Open the editor in a new tab">
-              Open ↗
-            </SmallButton>
+          {/* Nothing to press when the sandbox itself is unreachable. */}
+          {code?.running === false || code?.error ? null : (
+            <Controls
+              state={state}
+              enabled={code?.enabled}
+              url={editorHost === null ? null : url}
+              onAction={onAction}
+            />
           )}
         </div>
       </div>
     </div>
+  );
+}
+
+function Controls({
+  state,
+  enabled,
+  /** Null when the configured URL is unusable — a dead link helps nobody. */
+  url,
+  onAction,
+}: {
+  state: string;
+  enabled?: boolean;
+  url: string | null;
+  onAction: (action: "start" | "stop" | "restart") => Promise<void>;
+}) {
+  return (
+    <>
+      {state !== "starting" && enabled !== false && (
+        <SmallButton onClick={() => void onAction("start")}>Start</SmallButton>
+      )}
+      {/* Reachable at last: `starting` and `running` previously offered no
+          control at all, so a wedged editor could only be recovered by
+          restarting the container. */}
+      {(state === "running" || state === "starting") && (
+        <SmallButton onClick={() => void onAction("stop")}>Stop</SmallButton>
+      )}
+      {state === "running" && url !== null && (
+        <SmallButton href={url} label="Open the editor in a new tab">
+          Open ↗
+        </SmallButton>
+      )}
+    </>
   );
 }
 
