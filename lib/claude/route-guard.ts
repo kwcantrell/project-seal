@@ -1,5 +1,7 @@
 import "server-only";
 
+import type * as z from "zod";
+
 import { isAgentAllowed } from "@/lib/allowlist";
 import { getOptionalUser } from "@/lib/dal";
 
@@ -55,4 +57,40 @@ export async function guard(request?: Request): Promise<Response | null> {
   }
 
   return null;
+}
+
+/**
+ * Reads a JSON body and validates it, returning either the parsed value or the
+ * 400 to send back.
+ *
+ * The two failures are deliberately reported differently — a body that is not
+ * JSON at all is a different bug from one that is JSON of the wrong shape —
+ * and this pairs with `guard` above for the same reason that one exists:
+ * hand-copied into every route, the wording and the status drift apart, and
+ * the version in the route nobody has touched lately is the one that is wrong.
+ */
+export async function parseJsonBody<T extends z.ZodType>(
+  request: Request,
+  schema: T,
+): Promise<{ data: z.infer<T>; error?: never } | { data?: never; error: Response }> {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return {
+      error: Response.json({ error: "Malformed request body." }, { status: 400 }),
+    };
+  }
+
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) {
+    return {
+      error: Response.json(
+        { error: parsed.error.issues[0]?.message ?? "Invalid request." },
+        { status: 400 },
+      ),
+    };
+  }
+
+  return { data: parsed.data };
 }

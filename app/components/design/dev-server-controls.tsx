@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
+import { usePoll } from "@/app/components/design/hooks";
+import { SmallButton } from "@/app/components/design/small-button";
 import type { DevStatus } from "@/app/components/design/preview-pane";
 
 /**
@@ -67,28 +69,11 @@ export function DevServerControls({
   );
 }
 
-function SmallButton({
-  onClick,
-  disabled,
-  children,
-}: {
-  onClick: () => void;
-  disabled?: boolean;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className="rounded-md border border-black/15 px-2 py-1 text-xs text-foreground/70 transition-colors hover:bg-black/5 disabled:opacity-50 dark:border-white/20 dark:hover:bg-white/5"
-    >
-      {children}
-    </button>
-  );
-}
-
 type LogLine = { seq: number; ts: number; source: string; line: string };
+
+/** Poll cadence for the log stream, and how far it backs off when quiet. */
+const LOG_POLL_MS = 1_500;
+const LOG_POLL_MAX_MS = 8_000;
 
 /**
  * The shared design-mode log stream: clone, npm install, dev server and
@@ -99,14 +84,17 @@ type LogLine = { seq: number; ts: number; source: string; line: string };
 export function LogDrawer() {
   const [lines, setLines] = useState<LogLine[]>([]);
   const afterRef = useRef(0);
+  const quietRef = useRef(0);
   const scrollRef = useRef<HTMLPreElement | null>(null);
   const pinnedRef = useRef(true);
 
-  useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-
-    const tick = async () => {
+  // Polls only while mounted — closing the drawer stops the traffic entirely —
+  // and backs off while nothing is being logged. Every request costs an auth
+  // round trip on the server, so a drawer left open during a long quiet stretch
+  // was spending ~40 of them a minute to be told nothing had happened.
+  // Anything that logs restores the fast cadence on the next tick.
+  usePoll(
+    useCallback(async () => {
       try {
         const response = await fetch(
           `/api/design/dev/logs?after=${afterRef.current}`,
@@ -117,26 +105,21 @@ export function LogDrawer() {
             lines: LogLine[];
             next: number;
           };
-          if (!cancelled && payload.lines.length > 0) {
+          if (payload.lines.length > 0) {
             afterRef.current = payload.next;
+            quietRef.current = 0;
             // Cap what the DOM holds to what the bridge itself retains.
-            setLines((existing) =>
-              [...existing, ...payload.lines].slice(-1_000),
-            );
+            setLines((existing) => [...existing, ...payload.lines].slice(-1_000));
+            return LOG_POLL_MS;
           }
         }
       } catch {
         // Transient — the next poll answers.
       }
-      if (!cancelled) timer = setTimeout(tick, 1_500);
-    };
-
-    void tick();
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, []);
+      quietRef.current += 1;
+      return Math.min(LOG_POLL_MS * 2 ** quietRef.current, LOG_POLL_MAX_MS);
+    }, []),
+  );
 
   // Follow the tail, but never yank the view away from someone scrolled up.
   useEffect(() => {

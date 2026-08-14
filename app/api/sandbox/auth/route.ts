@@ -1,7 +1,7 @@
 import * as z from "zod";
 
 import { BRIDGE_TOKEN, BRIDGE_URL } from "@/lib/claude/config";
-import { guard } from "@/lib/claude/route-guard";
+import { guard, parseJsonBody } from "@/lib/claude/route-guard";
 
 /**
  * Signing the sandbox in to an Anthropic account, from the browser.
@@ -74,20 +74,8 @@ export async function POST(request: Request): Promise<Response> {
   const denied = await guard(request);
   if (denied) return denied;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return Response.json({ error: "Malformed request body." }, { status: 400 });
-  }
-
-  const parsed = ActionSchema.safeParse(body);
-  if (!parsed.success) {
-    return Response.json(
-      { error: parsed.error.issues[0]?.message ?? "Invalid request." },
-      { status: 400 },
-    );
-  }
+  const parsed = await parseJsonBody(request, ActionSchema);
+  if (parsed.error) return parsed.error;
 
   const { action } = parsed.data;
 

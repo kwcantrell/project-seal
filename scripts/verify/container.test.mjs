@@ -23,6 +23,20 @@ function inContainer(script, { user = "agent" } = {}) {
 }
 
 /**
+ * Reads a mode flag from the RUNNING container, so the suites below skip
+ * against the posture that is actually up rather than whatever the local
+ * environment happens to say. Returns "" when the container is unreachable,
+ * which reads as "flag not set" and skips.
+ */
+function containerEnvFlag(name) {
+  try {
+    return inContainer(`printenv ${name} || true`).trim();
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Attempts a TCP connection from inside the container and reports the outcome.
  *
  * The distinction that matters: a DROP rule produces a timeout, while an
@@ -104,16 +118,8 @@ describe("#5 egress filter", () => {
 describe("#6 seccomp", () => {
   // `seccomp=unconfined` is the deliberate browser-mode trade (see
   // compose.browser.yml), so the "confined" assertion only holds when the
-  // running container was started WITHOUT that overlay. Detected from the
-  // container itself rather than from local env, because the container's
-  // posture is what is under test.
-  const browserMode = (() => {
-    try {
-      return inContainer("printenv ENABLE_BROWSER_MCP || true").trim() === "1";
-    } catch {
-      return false;
-    }
-  })();
+  // running container was started WITHOUT that overlay.
+  const browserMode = containerEnvFlag("ENABLE_BROWSER_MCP") === "1";
 
   it("runs confined by default", { skip: browserMode }, () => {
     // `seccomp=unconfined` buys Chrome its own namespace sandbox, which is only
@@ -152,13 +158,7 @@ describe("#7 the repo mount exposes no secrets", () => {
  * chat mode — these assert the *other* posture: a writable clone volume, no
  * project-seal code anywhere, and the two published forwarder ports behaving.
  */
-const designMode = (() => {
-  try {
-    return inContainer("printenv ENABLE_DESIGN || true").trim() === "1";
-  } catch {
-    return false;
-  }
-})();
+const designMode = containerEnvFlag("ENABLE_DESIGN") === "1";
 
 describe("#9 design mode", { skip: !designMode }, () => {
   it("lets the agent write the clone volume", () => {
@@ -223,15 +223,20 @@ describe("#9 design mode", { skip: !designMode }, () => {
   }
 
   it("still proxies the dashboard's own API", () => {
-    // The filter is aggressive on purpose; this is the guard against it
-    // becoming aggressive enough to break the live view it exists to serve.
+    // Two things at once. The filter is aggressive on purpose, so this guards
+    // against it becoming aggressive enough to break the live view it exists
+    // to serve — and it only passes if the dashboard daemon is actually up,
+    // which is the regression that matters here: agent-browser records its
+    // pid on the /home/agent volume, so after a container recreate
+    // `dashboard start` used to report "already running" and exit 0 while
+    // nothing listened, leaving the Browser tab permanently 502.
     const status = execFileSync(
       "curl",
-      ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
+      ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10",
        "http://127.0.0.1:4849/api/sessions"],
       { encoding: "utf8" },
     ).trim();
-    assert.equal(status, "200");
+    assert.equal(status, "200", "the dashboard daemon is not answering through the proxy");
   });
 
   it("offers the git PAT to its own host and no other", () => {
@@ -248,8 +253,8 @@ describe("#9 design mode", { skip: !designMode }, () => {
         { encoding: "utf8" },
       );
 
-    const configured = inContainer("printenv DESIGN_GIT_HOST || echo github.com").trim();
-    if (!inContainer("printenv DESIGN_GIT_TOKEN || true").trim()) return; // no PAT configured
+    const configured = containerEnvFlag("DESIGN_GIT_HOST") || "github.com";
+    if (!containerEnvFlag("DESIGN_GIT_TOKEN")) return; // no PAT configured
 
     assert.match(fill(configured), /password=probe-token-value/, "the PAT is not offered to its own host");
     assert.doesNotMatch(

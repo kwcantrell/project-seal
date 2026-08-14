@@ -1,7 +1,7 @@
 import * as z from "zod";
 
-import { bridgeFetch, bridgeStatus } from "@/lib/claude/bridge";
-import { guard } from "@/lib/claude/route-guard";
+import { bridgeFetch } from "@/lib/claude/bridge";
+import { guard, parseJsonBody } from "@/lib/claude/route-guard";
 
 /**
  * Dev-server lifecycle for the design surface. Same thin-proxy shape as
@@ -10,9 +10,9 @@ import { guard } from "@/lib/claude/route-guard";
  * through.
  *
  * `start` returns as soon as the runner accepts it (state `installing` or
- * `starting`); the UI polls GET until `running`. `restart` is stop-then-start
- * composed here, because the bridge keeps its endpoint surface minimal and
- * stop already waits for the process group to die.
+ * `starting`); the UI then polls /api/design/status until `running`.
+ * `restart` is stop-then-start composed here, because the bridge keeps its
+ * endpoint surface minimal and stop already waits for the process group.
  */
 
 export const runtime = "nodejs";
@@ -26,35 +26,12 @@ const ActionSchema = z.object({
 const bridgePost = (path: string) =>
   bridgeFetch(path, { method: "POST", timeoutMs: 15_000 });
 
-export async function GET(): Promise<Response> {
-  const denied = await guard();
-  if (denied) return denied;
-
-  // Same normaliser as /api/design/repo. These two are polled together and
-  // rendered side by side, so a private copy of this mapping in either route
-  // shows up immediately as two components contradicting each other.
-  const status = await bridgeStatus("/dev/status");
-  return Response.json({ state: "idle", ...status });
-}
-
 export async function POST(request: Request): Promise<Response> {
   const denied = await guard(request);
   if (denied) return denied;
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return Response.json({ error: "Malformed request body." }, { status: 400 });
-  }
-
-  const parsed = ActionSchema.safeParse(body);
-  if (!parsed.success) {
-    return Response.json(
-      { error: parsed.error.issues[0]?.message ?? "Invalid request." },
-      { status: 400 },
-    );
-  }
+  const parsed = await parseJsonBody(request, ActionSchema);
+  if (parsed.error) return parsed.error;
 
   try {
     if (parsed.data.action === "restart") {

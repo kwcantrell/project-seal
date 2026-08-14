@@ -44,8 +44,19 @@ const STOP_TIMEOUT_MS = 5_000;
 /** How long a restart waits for the old dev server to release the port. */
 const PORT_FREE_TIMEOUT_MS = 10_000;
 
-/** Log ring buffer bounds. Entries are single lines. */
+/**
+ * Log ring buffer bounds.
+ *
+ * The line cap alone is not a memory bound: `git clone --progress` and npm
+ * spinners emit bare-\r progress that never breaks a line, and a bundler can
+ * print a minified module or a giant stack as ONE line. A thousand entries of
+ * unbounded length is tens of megabytes pinned in the bridge and re-encoded
+ * into every poll response, so the byte caps below are the real limit and the
+ * line count is just the tail length.
+ */
 const LOG_MAX_LINES = 1_000;
+const LOG_MAX_LINE_BYTES = 4_000;
+const LOG_MAX_TOTAL_BYTES = 512 * 1024;
 
 /** Re-check the dashboard daemon this often (it is a separate background process). */
 const DASHBOARD_CHECK_MS = 60_000;
@@ -76,13 +87,25 @@ export function createDesignRuntime({
   // very old lines stop being retrievable.
   const logs = [];
   let logSeq = 0;
+  let logBytes = 0;
 
   function pushLog(source, text) {
-    for (const line of String(text).split(/\r?\n/)) {
+    // \r splits too: carriage-return progress output is one endless "line"
+    // otherwise, and the truncation below would keep only its first 4KB
+    // forever rather than showing the latest state.
+    for (const line of String(text).split(/\r\n|[\r\n]/)) {
       if (!line) continue;
-      logs.push({ seq: ++logSeq, ts: Date.now(), source, line });
+      const clipped =
+        line.length > LOG_MAX_LINE_BYTES
+          ? `${line.slice(0, LOG_MAX_LINE_BYTES)}… (${line.length - LOG_MAX_LINE_BYTES} more characters)`
+          : line;
+      logs.push({ seq: ++logSeq, ts: Date.now(), source, line: clipped });
+      logBytes += clipped.length;
     }
-    if (logs.length > LOG_MAX_LINES) logs.splice(0, logs.length - LOG_MAX_LINES);
+
+    while (logs.length > LOG_MAX_LINES || (logBytes > LOG_MAX_TOTAL_BYTES && logs.length > 1)) {
+      logBytes -= logs.shift().line.length;
+    }
   }
 
   /**
@@ -154,10 +177,41 @@ export function createDesignRuntime({
   // instead, exactly as it does for the dev server's install step.
   const clone = { running: false, error: null };
 
+  /**
+   * Composed status is cached briefly because it is polled, not asked for:
+   * four `git` forks per call, one of them a `status --porcelain` that stats
+   * the entire worktree. At the page's idle cadence that was a couple of dozen
+   * processes a minute, forever, to report a line that changes only when the
+   * agent or this runner touches the repo.
+   *
+   * Short enough (3s) that the UI still feels live after a commit; `bump()`
+   * drops it outright on the transitions this runner already knows about.
+   */
+  const REPO_STATUS_TTL_MS = 3_000;
+  let repoStatusCache = { until: 0, value: null };
+
+  function invalidateRepoStatus() {
+    repoStatusCache = { until: 0, value: null };
+  }
+
   async function repoStatus() {
+    if (Date.now() < repoStatusCache.until && repoStatusCache.value) {
+      // The two volatile fields are answered from live state rather than the
+      // snapshot, so a clone starting or failing is never up to 3s stale.
+      return { ...repoStatusCache.value, cloning: clone.running, cloneError: clone.error };
+    }
+
     if (!existsSync(join(appDir, ".git"))) {
       return { cloned: false, cloning: clone.running, cloneError: clone.error };
     }
+
+    // Mid-clone the worktree is being written by git itself: `status
+    // --porcelain` would walk a tree that is changing under it, at the fast
+    // poll cadence, to report a "dirty" flag that means nothing yet.
+    if (clone.running) {
+      return { cloned: true, cloning: true, cloneError: clone.error, dirty: null };
+    }
+
     const [remote, branch, head, porcelain] = await Promise.all([
       capture("git", ["-C", appDir, "remote", "get-url", "origin"]),
       capture("git", ["-C", appDir, "branch", "--show-current"]),
@@ -180,15 +234,15 @@ export function createDesignRuntime({
       }
     }
 
-    return {
+    const value = {
       cloned: true,
-      cloning: clone.running,
-      cloneError: clone.error,
       url,
       branch: branch || null,
       head: head || null,
       dirty: porcelain === null ? null : porcelain.length > 0,
     };
+    repoStatusCache = { until: Date.now() + REPO_STATUS_TTL_MS, value };
+    return { ...value, cloning: clone.running, cloneError: clone.error };
   }
 
   /**
@@ -233,6 +287,7 @@ export function createDesignRuntime({
 
     clone.running = true;
     clone.error = null;
+    invalidateRepoStatus();
     doClone(parsed, branchRef)
       .catch((cause) => {
         clone.error = cause.message;
@@ -240,6 +295,9 @@ export function createDesignRuntime({
       })
       .finally(() => {
         clone.running = false;
+        // The repo just became a different repo; nothing about the cached
+        // snapshot survives that.
+        invalidateRepoStatus();
       });
 
     return { started: true, cloning: true };
@@ -326,8 +384,6 @@ export function createDesignRuntime({
     state: "idle",
     child: null,
     exitCode: null,
-    startedAt: null,
-    restarts: 0,
   };
 
   // Bumped on every start/stop so async continuations from a previous
@@ -340,8 +396,8 @@ export function createDesignRuntime({
       state: dev.state,
       pid: dev.child?.pid ?? null,
       exitCode: dev.exitCode,
-      startedAt: dev.startedAt,
-      restarts: dev.restarts,
+      // Config, not bookkeeping — it costs nothing to keep correct and it is
+      // the number the "is the dev script honoring PORT?" question is about.
       port: devPort,
       cloning: clone.running,
     };
@@ -387,9 +443,7 @@ export function createDesignRuntime({
     }
 
     const generation = ++devGeneration;
-    if (dev.state === "exited") dev.restarts += 1;
     dev.exitCode = null;
-    dev.startedAt = Date.now();
     dev.state = needsInstall() ? "installing" : "starting";
 
     // Fire and forget: the caller gets the state machine, the log buffer gets
@@ -510,6 +564,7 @@ export function createDesignRuntime({
     // frameworks, an accepted TCP connection does not. Polls for as long as
     // the process lives — a slow first compile beats a false "exited".
     const pollStarted = Date.now();
+    let lastWarnedAt = pollStarted;
     const poll = setInterval(() => {
       if (generation !== devGeneration || dev.state !== "starting") {
         clearInterval(poll);
@@ -526,7 +581,11 @@ export function createDesignRuntime({
       });
       probe.once("error", () => {
         probe.destroy();
-        if (Date.now() - pollStarted > 30_000 && (Date.now() - pollStarted) % 30_000 < 600) {
+        // A plain "has it been 30s since the last one" — the previous version
+        // tested elapsed-time-modulo-30s against a 600ms window, which only
+        // fired when a 500ms interval happened to land inside it.
+        if (Date.now() - lastWarnedAt > 30_000) {
+          lastWarnedAt = Date.now();
           pushLog("dev", `still waiting for something to listen on ${devPort} — is the dev script honoring PORT?`);
         }
       });
@@ -637,24 +696,41 @@ export function createDesignRuntime({
     probe.once("error", () => {
       probe.destroy();
       dashboardStarting = true;
-      const child = spawn("agent-browser", ["dashboard", "start", "--port", String(dashPort)], {
-        env: { ...childEnv(), AGENT_BROWSER_DASHBOARD_PORT: String(dashPort) },
+
+      // `dashboard stop` FIRST, and it is not belt-and-braces: agent-browser
+      // records the daemon's pid under ~/.agent-browser, which is a named
+      // volume that outlives the container. After a recreate the process is
+      // gone but the record is not, so `dashboard start` reports "Dashboard
+      // already running" and exits 0 without starting anything — the proxy
+      // then 502s forever while the logs claim success. Stopping clears the
+      // stale record; there is nothing live to lose, because this path only
+      // runs when nothing is answering on the port.
+      const reset = spawn("agent-browser", ["dashboard", "stop"], {
+        env: childEnv(),
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });
-      attachOutput(child, "dashboard");
-      child.on("error", (cause) => {
-        dashboardStarting = false;
-        pushLog("dashboard", `could not run agent-browser: ${cause.message}`);
-      });
-      child.on("close", (code) => {
-        dashboardStarting = false;
-        if (code !== 0) {
-          pushLog(
-            "dashboard",
-            `dashboard start exited ${code} — if the browser is missing, run \`npm run sandbox:browser-install\` on the host`,
-          );
-        }
+      reset.on("error", () => {});
+      reset.on("close", () => {
+        const child = spawn("agent-browser", ["dashboard", "start", "--port", String(dashPort)], {
+          env: { ...childEnv(), AGENT_BROWSER_DASHBOARD_PORT: String(dashPort) },
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: true,
+        });
+        attachOutput(child, "dashboard");
+        child.on("error", (cause) => {
+          dashboardStarting = false;
+          pushLog("dashboard", `could not run agent-browser: ${cause.message}`);
+        });
+        child.on("close", (code) => {
+          dashboardStarting = false;
+          if (code !== 0) {
+            pushLog(
+              "dashboard",
+              `dashboard start exited ${code} — if the browser is missing, run \`npm run sandbox:browser-install\` on the host`,
+            );
+          }
+        });
       });
     });
   }
@@ -784,6 +860,18 @@ export function createDesignRuntime({
     devStop,
     devStatus,
     logsAfter,
+    /**
+     * Both state machines in one response.
+     *
+     * The design page renders them side by side and polls them together, so
+     * two separate endpoints cost two authenticated round trips (each with its
+     * own Supabase session check on the Next side) per tick to answer one
+     * question. They also live in this same module, so there was never a
+     * second hop's worth of work to do.
+     */
+    async status() {
+      return { repo: await repoStatus(), dev: devStatus() };
+    },
     /** Non-null while the working copy is being replaced — turns must not run. */
     turnBlockReason() {
       return clone.running

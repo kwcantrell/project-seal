@@ -283,6 +283,11 @@ const design =
 async function handleDesign(req, res) {
   const url = new URL(req.url, "http://bridge");
 
+  // What the design page actually polls: both state machines, one hop.
+  if (req.method === "GET" && url.pathname === "/design/status") {
+    json(res, 200, await design.status());
+    return;
+  }
   if (req.method === "GET" && url.pathname === "/repo/status") {
     json(res, 200, await design.repoStatus());
     return;
@@ -699,7 +704,12 @@ const server = createServer(async (req, res) => {
   // Design mode: repo + dev-server management. Deliberately outside the turn
   // slot — a running dev server must never block a turn, and status polls
   // must never contend with one.
-  if (design && (req.url?.startsWith("/repo/") || req.url?.startsWith("/dev/"))) {
+  if (
+    design &&
+    (req.url?.startsWith("/repo/") ||
+      req.url?.startsWith("/dev/") ||
+      req.url?.startsWith("/design/"))
+  ) {
     handleDesign(req, res);
     return;
   }

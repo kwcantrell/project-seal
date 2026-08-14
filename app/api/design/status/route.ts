@@ -1,0 +1,40 @@
+import { bridgeStatus } from "@/lib/claude/bridge";
+import { guard } from "@/lib/claude/route-guard";
+
+/**
+ * Both design state machines — the cloned repo and the dev server — in one
+ * response, because the page renders them side by side and asks for them
+ * together.
+ *
+ * As two endpoints this cost two authenticated round trips per poll: each ran
+ * its own `guard()`, and `getOptionalUser()` is a call to the Supabase auth
+ * server, not a local cookie check (React's `cache()` dedupes within a single
+ * render pass, not across requests). Half the design surface's steady-state
+ * traffic was that duplication. The bridge owns both machines in one module,
+ * so it answers both in one hop too.
+ *
+ * The mutating routes stay separate: /api/design/repo POSTs a clone,
+ * /api/design/dev POSTs a lifecycle action.
+ */
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET(): Promise<Response> {
+  const denied = await guard();
+  if (denied) return denied;
+
+  const status = await bridgeStatus("/design/status");
+
+  // Flattened onto each half so the two keep the running/designMode contract
+  // the UI already reads, without the caller having to merge anything.
+  const { running, designMode, error, repo, dev } = status as typeof status & {
+    repo?: Record<string, unknown>;
+    dev?: Record<string, unknown>;
+  };
+
+  return Response.json({
+    repo: { cloned: false, ...(repo ?? {}), running, designMode, error },
+    dev: { state: "idle", ...(dev ?? {}), running, designMode, error },
+  });
+}

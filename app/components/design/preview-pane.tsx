@@ -6,7 +6,9 @@ import {
   DevServerControls,
   LogDrawer,
 } from "@/app/components/design/dev-server-controls";
+import { usePoll, useEverTrue } from "@/app/components/design/hooks";
 import { RepoCard } from "@/app/components/design/repo-card";
+import { SmallButton } from "@/app/components/design/small-button";
 import { AGENT_DASHBOARD_URL, DESIGN_APP_URL } from "@/lib/design/config";
 
 /**
@@ -56,6 +58,13 @@ export type ClonePayload = {
 
 type Tab = "app" | "browser";
 
+/** Both halves, as /api/design/status returns them. */
+type DesignStatus = { repo: RepoStatus; dev: DevStatus };
+
+/** Poll cadence: fast while something is in motion, slow when it is not. */
+const ACTIVE_POLL_MS = 2_000;
+const IDLE_POLL_MS = 10_000;
+
 export function PreviewPane() {
   const [repo, setRepo] = useState<RepoStatus | null>(null);
   const [dev, setDev] = useState<DevStatus | null>(null);
@@ -70,44 +79,52 @@ export function PreviewPane() {
   // Once the dev server has been seen running, keep the app iframe mounted
   // through later state flaps (a restart briefly reads `starting`) so an HMR
   // reconnect can do its job instead of a full reload losing app state.
-  // (Guarded set-during-render is React's own "adjust state on prop change"
-  // pattern — a latch, not a loop.)
-  const [appEverRan, setAppEverRan] = useState(false);
-  if (dev?.state === "running" && !appEverRan) setAppEverRan(true);
+  const appEverRan = useEverTrue(dev?.state === "running");
 
-  const refresh = useCallback(async () => {
+  // The previous response, verbatim. Comparing the raw text before parsing is
+  // what keeps an idle page idle: the status is identical on almost every
+  // tick, and calling setState with a freshly-parsed (therefore
+  // referentially-new) object re-rendered the whole right pane — tabs,
+  // controls, repo card, iframe wrappers — every 10 seconds, forever, and
+  // re-fired the auto-start effect each time for good measure.
+  const lastRef = useRef<{ text: string; value: DesignStatus | null }>({
+    text: "",
+    value: null,
+  });
+
+  const refresh = useCallback(async (): Promise<DesignStatus | null> => {
     try {
-      const [repoRes, devRes] = await Promise.all([
-        fetch("/api/design/repo", { cache: "no-store" }),
-        fetch("/api/design/dev", { cache: "no-store" }),
-      ]);
-      if (repoRes.ok) setRepo((await repoRes.json()) as RepoStatus);
-      if (devRes.ok) setDev((await devRes.json()) as DevStatus);
+      // One endpoint, one auth check, one hop to the bridge — the two halves
+      // are rendered together and were previously fetched separately.
+      const response = await fetch("/api/design/status", { cache: "no-store" });
+      if (!response.ok) return lastRef.current.value;
+
+      const text = await response.text();
+      if (text !== lastRef.current.text) {
+        const value = JSON.parse(text) as DesignStatus;
+        lastRef.current = { text, value };
+        setRepo(value.repo);
+        setDev(value.dev);
+      }
+      return lastRef.current.value;
     } catch {
       // Transient — the next poll answers.
+      return lastRef.current.value;
     }
   }, []);
 
-  // One polling loop for both statuses. Fast while something is in motion
-  // (clone, install, cold start), slow once the surface is just sitting there.
-  useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = async () => {
-      await refresh();
-      if (cancelled) return;
+  // One loop, started once. The cadence comes from what the tick just read,
+  // not from a dependency list — see usePoll.
+  usePoll(
+    useCallback(async () => {
+      const status = await refresh();
       const active =
-        repo?.cloning === true ||
-        dev?.state === "installing" ||
-        dev?.state === "starting";
-      timer = setTimeout(tick, active ? 2_000 : 10_000);
-    };
-    void tick();
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [refresh, repo?.cloning, dev?.state]);
+        status?.repo?.cloning === true ||
+        status?.dev?.state === "installing" ||
+        status?.dev?.state === "starting";
+      return active ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+    }, [refresh]),
+  );
 
   // Auto-start once per page visit: a cloned repo with an idle dev server is
   // someone arriving at the page expecting a preview. `exited` deliberately
@@ -183,7 +200,7 @@ export function PreviewPane() {
             showLogs={showLogs}
             onToggleLogs={() => setShowLogs((value) => !value)}
           />
-          <HeaderIconButton
+          <SmallButton
             label="Reload"
             onClick={() =>
               tab === "app"
@@ -192,15 +209,13 @@ export function PreviewPane() {
             }
           >
             ⟳
-          </HeaderIconButton>
-          <a
+          </SmallButton>
+          <SmallButton
             href={tab === "app" ? DESIGN_APP_URL : AGENT_DASHBOARD_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="rounded-md border border-black/15 px-2 py-1 text-xs text-foreground/70 transition-colors hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5"
+            label="Open in a new tab"
           >
             Open ↗
-          </a>
+          </SmallButton>
         </div>
       </div>
 
@@ -264,28 +279,6 @@ function TabButton({
   );
 }
 
-function HeaderIconButton({
-  label,
-  onClick,
-  children,
-}: {
-  label: string;
-  onClick: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      onClick={onClick}
-      className="rounded-md border border-black/15 px-2 py-1 text-xs text-foreground/70 transition-colors hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5"
-    >
-      {children}
-    </button>
-  );
-}
-
 /** Mounts its iframe on first visibility and never unmounts it after. */
 function BrowserFrame({
   visible,
@@ -294,9 +287,8 @@ function BrowserFrame({
   visible: boolean;
   frameKey: number;
 }) {
-  const [everVisible, setEverVisible] = useState(visible);
-  if (visible && !everVisible) setEverVisible(true);
-  if (!everVisible) return null;
+  // Unmounting would drop the dashboard's live WebSocket mid-frame.
+  if (!useEverTrue(visible)) return null;
   return (
     <div className={visible ? "h-full" : "hidden"}>
       <iframe
