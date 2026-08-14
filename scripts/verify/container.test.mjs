@@ -238,6 +238,55 @@ describe("#9 design mode", { skip: !designMode }, () => {
     });
   }
 
+  /**
+   * The agent's profiling channel.
+   *
+   * Every assertion here started as a live failure: a turn's `inspect_*` tools
+   * connected and then answered `fetch failed` on every call, because
+   * entrypoint.sh drops agent-uid TCP to the bridge port on purpose. The fix
+   * was a unix socket, and these pin BOTH halves of it — the socket works, and
+   * the rule that made it necessary is still in force.
+   */
+  describe("profiling socket", () => {
+    const fromAgent = (script) => inContainer(script).trim();
+
+    it("exists, owned by the agent and not world-readable", () => {
+      const line = fromAgent("ls -l /tmp/seal-inspect.sock");
+      assert.match(line, /^srw-------/, `unexpected mode on the profiling socket: ${line}`);
+    });
+
+    it("refuses a caller without the inspect token", () => {
+      const status = fromAgent(
+        "curl -s -o /dev/null -w '%{http_code}' --max-time 5 " +
+          "--unix-socket /tmp/seal-inspect.sock http://localhost/design/inspect",
+      );
+      assert.equal(status, "401");
+    });
+
+    it("serves nothing but the profiling endpoints", () => {
+      // The narrow credential would be worth little if this socket also
+      // reached /turn or /repo/clone. Refused before dispatch, so a route
+      // added to handleDesign later cannot quietly become reachable.
+      for (const path of ["/turn", "/repo/status", "/code/status", "/design/status"]) {
+        const status = fromAgent(
+          "curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST " +
+            `--unix-socket /tmp/seal-inspect.sock http://localhost${path}`,
+        );
+        assert.equal(status, "401", `${path} answered ${status} instead of refusing`);
+      }
+    });
+
+    it("still cannot reach the bridge's TCP port from the agent uid", () => {
+      // The reason the socket exists. If this ever connects, the egress rule
+      // has been lost and the agent can talk to /turn directly.
+      const result = fromAgent(
+        "curl -s -o /dev/null -w '%{http_code}' --max-time 4 " +
+          "http://127.0.0.1:4870/health || echo BLOCKED",
+      );
+      assert.match(result, /BLOCKED|^000$/, `the agent reached the bridge port: ${result}`);
+    });
+  });
+
   it("still proxies the dashboard's own API", () => {
     // Two things at once. The filter is aggressive on purpose, so this guards
     // against it becoming aggressive enough to break the live view it exists

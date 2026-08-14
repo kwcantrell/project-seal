@@ -30,7 +30,7 @@ function localServer(file, env = {}) {
   };
 }
 
-export function mcpServers() {
+export function mcpServers({ nextMcpUrl = null, inspectToken = null, inspectSocket = null } = {}) {
   const servers = {};
 
   /* ---- agent-browser: a real Chrome inside the sandbox ------------------- */
@@ -64,6 +64,50 @@ export function mcpServers() {
       ],
       env: {},
     };
+  }
+
+  /* ---- inspect: profile the app the design surface is running ------------ */
+
+  // Design mode only, and only with a token to call back with — "absent, not
+  // degraded" applies twice here.
+  //
+  // WHY THIS EXISTS RATHER THAN `--tools debug,react` ON THE BROWSER SERVER
+  // ABOVE. agent-browser can already do all of this; the profiles are just
+  // coarse. `debug` is console/errors/trace/profiler/a11y AND install, upgrade,
+  // doctor, dashboard, chat, plugins and diff — dozens of tools in context on
+  // every turn to reach five. This is the same explicit-list posture as the rest
+  // of this file: a named set, with the argv built from a validated vocabulary
+  // in probes.mjs rather than passed through.
+  //
+  // It also routes through the bridge instead of shelling out, so a probe the
+  // model runs lands in the same queue, the same log buffer and the same result
+  // cache the user's Inspect drawer reads. One browser session, one story.
+  //
+  // Over a UNIX SOCKET, not the bridge's TCP port: entrypoint.sh drops
+  // agent-uid traffic to that port on purpose, and the right answer to "the
+  // agent cannot reach the bridge" is a channel that carries only profiling,
+  // not a hole in the egress filter.
+  if (process.env.ENABLE_DESIGN === "1" && inspectToken && inspectSocket) {
+    servers.inspect = localServer("./inspect.mjs", {
+      SEAL_INSPECT_SOCKET: inspectSocket,
+      // Scoped to /design/inspect* — it cannot start a turn. See bridge.mjs.
+      SEAL_INSPECT_TOKEN: inspectToken,
+    });
+  }
+
+  /* ---- next-devtools: the dev server's own MCP endpoint ------------------ */
+
+  // Next 16 mounts an MCP server at /_next/mcp — build errors, runtime errors
+  // with source-mapped stacks, the route table, Turbopack compilation issues.
+  //
+  // Registered only when the bridge has PROBED it and found it there, which is
+  // not a formality: the middleware is installed by `next dev`'s router-server,
+  // so a repo that serves Next from its own process does not have it (the
+  // default repo is one — its live preview answers 404). Registering it blind
+  // would give the model a tool that always errors, which is exactly what rule 2
+  // above forbids.
+  if (nextMcpUrl) {
+    servers["next-devtools"] = { type: "http", url: nextMcpUrl };
   }
 
   /* ---- Supabase: this app's own database --------------------------------- */

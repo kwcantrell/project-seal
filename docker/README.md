@@ -278,6 +278,92 @@ What changes, and the reasoning:
   through the authenticated `GET /code/status`; the Code tab's "Show password"
   button is that endpoint.
 
+### Profiling the running app
+
+The Inspect drawer on `/dashboard/design`, and the agent's `inspect_*` tools,
+are the same thing: allowlisted `agent-browser` commands run against the app,
+through the bridge, with one set of results.
+
+**Everything here measures the page in Claude's browser, not the App tab.** The
+App tab is a cross-origin iframe, so nothing on the dashboard can read its
+console or its timings; the alternative — proxying the app through an L7 that
+injects an instrumentation script — means rewriting the user's own HTML, and is
+refused. So the probes address the agent-browser session, which is exactly what
+the "Claude's browser" tab shows live. Every surface says so rather than
+implying otherwise.
+
+`docker/probes.mjs` is the vocabulary, pure and asserted in
+`tests/probes.spec.ts`: `vitals`, `console`, `errors`, `a11y`, `react_tree`,
+`react_suspense`, `react_renders_start` / `_stop`, `network_requests`, plus the
+steps a flow needs to get somewhere first (`navigate`, `click`, `fill`, `wait`,
+`reload`). Nothing else is reachable, and **no caller-supplied value may begin
+with `-`** — without that rule a selector is a flag, and a flag is the rest of
+the CLI. `navigate` takes a *path*, so this profiles the app under design and
+not the internet.
+
+- **One slot.** Probes serialize: a second request gets a 409 naming what holds
+  it. Commands against a single browser session interleave badly — a
+  `react renders stop` arriving between a `navigate` and its `vitals` reads a
+  different page than the one that was asked about. The agent's tools go through
+  the bridge for exactly this reason, rather than shelling out beside it.
+  Turns are deliberately *not* blocked: profiling while the agent thinks is the
+  normal case.
+- **Flows** are several steps in one `agent-browser batch`, which is what makes
+  "navigate, record, click, stop, measure" address one page. Note that the
+  documented argv form of `batch` does not work in 0.33.2 — each JSON array
+  arrives comma-joined as one token — so the steps go in on **stdin** as a
+  single array of arrays. That is the better transport anyway: a selector with
+  spaces survives it. A flow can be saved by name, and saved flows appear as
+  buttons in the drawer; they live in `$HOME/.seal/inspect-flows.json` (the
+  agent-home volume, so they outlive the working copy, which every clone
+  empties), and are re-validated on load so a stale one costs one flow rather
+  than the feature.
+- **React needs the hook injected before page JS.** The runner opens the app
+  with `--enable react-devtools`, which is the only moment it can be done —
+  React registers with whatever hook exists at that instant, so a page already
+  loaded cannot be upgraded and every react probe answers "No React renderer
+  attached" forever. The drawer recognises that exact string and offers a reopen
+  instead of showing it to a human.
+- **Why a curated MCP server rather than `--tools debug,react`.** agent-browser
+  can already do all of this; its profiles are just coarse. `debug` is
+  console/errors/trace/profiler/a11y **and** install, upgrade, doctor,
+  dashboard, chat, plugins and diff — dozens of tools in context on every turn
+  to reach five. `mcp/inspect.mjs` is the same explicit-list posture as the rest
+  of that directory.
+- **The agent reaches the bridge over a unix socket, not the port.**
+  `entrypoint.sh` drops agent-uid TCP to `BRIDGE_PORT` deliberately — "stop the
+  agent reaching the bridge itself" — so the obvious implementation does not
+  work, and the fix is not a hole in that rule. `/tmp/seal-inspect.sock` (mode
+  0600) serves `/design/inspect*` and refuses every other path *before*
+  dispatch, so a route added to `handleDesign` later cannot quietly become
+  reachable from it. Both halves are asserted in
+  `scripts/verify/container.test.mjs` #9, including that the TCP port is still
+  blocked; the failure that produced them was a turn whose tools connected and
+  then answered `fetch failed` on every call.
+- **The inspect token is not a boundary.** It is a per-boot credential
+  authorizing `/design/inspect*` and nothing else — it cannot start a turn,
+  which is the point, because `BRIDGE_TOKEN` can, and putting that in the
+  model's tool config would undo what `PRIVATE_VARS` exists for. It is not
+  secrecy: the agent shares this uid and can run `agent-browser` from its own
+  shell regardless. Same blast-radius reasoning as `CODE_SERVER_PASSWORD`.
+
+**Next's own dev tools, when the repo exposes them.** Next 16 mounts an MCP
+endpoint at `/_next/mcp` with no config flag — build errors, runtime errors with
+source-mapped stacks, the route table, Turbopack compilation issues. It is
+mounted by `next dev`'s router-server, so a repo that serves Next from its own
+process (the `via root-script` shape above) does not have it: the default repo
+is one, and its live preview answers a plain 404. The bridge therefore **probes**
+for it on each dev-server start and only registers `next-devtools` with the CLI
+when it answered — rule 2 of the MCP section, applied. The drawer's footer says
+which case a repo is in.
+
+Two things worth turning on in the app itself, which are edits to the user's
+`next.config` and so belong to the agent on request rather than to this
+plumbing: `experimental.requestInsights` makes Next's `get_request_insights`
+tool return a server-side span timeline (slow renders, fetch cache behaviour),
+and `logging.browserToTerminal` routes the app's own browser console into the
+dev server's output, which is this runner's log buffer.
+
 ### Embedding code-server (three measured facts)
 
 All against 4.132.0, none of them documented upstream, each found by probing a
@@ -388,7 +474,7 @@ Design-mode honest limits, on top of the standing ones below:
 ## Tests
 
 ```bash
-npm test              # fast, no container: parser replay, slot lifecycle, session derivation, code-server argv, Next detection + dev argv
+npm test              # fast, no container: parser replay, slot lifecycle, session derivation, code-server argv, Next detection + dev argv, probe argv + vitals ratings
 npm run test:integration   # needs the sandbox up
 ```
 
@@ -415,6 +501,15 @@ failure.
 - **The egress filter lives only as long as nothing inside removes it.**
   Host-level rules on `DOCKER-USER` cannot be undone from in here and are
   stronger; not built.
+- **Profiling reads Claude's browser, not the App tab.** The two are different
+  browser sessions on the same URL, so a measurement is of the page Claude
+  navigated — which is why the drawer has a route box, and why the Browser tab
+  next to it is the ground truth for what was measured.
+- **`AGENT_BROWSER_VERSION` is pinned for the profiling surface too, not just
+  MCP.** `probes.mjs` builds argv against 0.33.2's actual behaviour, including
+  the `batch`-on-stdin form its own help text gets wrong. Bumping it without
+  re-running the probes in a live container is how a flow starts failing with
+  "Unknown command".
 - **Bumping `CLAUDE_CODE_VERSION`** in the Dockerfile without re-running the
   parser replay harness is how `normalize.ts` silently starts mis-rendering.
   The pin is 2.1.231 because that is the version its behaviour was

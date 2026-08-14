@@ -28,10 +28,11 @@ export async function GET(): Promise<Response> {
 
   // Flattened onto each half so the two keep the running/designMode contract
   // the UI already reads, without the caller having to merge anything.
-  const { running, designMode, error, repo, dev, code } = status as typeof status & {
+  const { running, designMode, error, repo, dev, code, inspect } = status as typeof status & {
     repo?: Record<string, unknown>;
     dev?: Record<string, unknown>;
     code?: Record<string, unknown>;
+    inspect?: Record<string, unknown>;
   };
 
   return Response.json({
@@ -50,5 +51,9 @@ export async function GET(): Promise<Response> {
       designMode,
       error,
     },
+    // Passed through as-is, with no running/designMode of its own: it is a
+    // summary of the last measurement rather than a state machine, and the App
+    // tab's dot hides itself when there has not been one.
+    inspect: inspect ?? null,
   });
 }

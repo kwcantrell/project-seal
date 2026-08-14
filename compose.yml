@@ -93,7 +93,17 @@ services:
       # --- MCP servers (docker/mcp/servers.mjs) ---
       # Both are absent unless explicitly configured, never half-enabled.
       ENABLE_BROWSER_MCP: ${ENABLE_BROWSER_MCP:-0}
+      # ONE session name, shared by the browser MCP tools, the open-on-start in
+      # design mode, every profiling probe, and the dashboard's live viewport.
+      # That is what makes the Browser tab a view OF THE PAGE THE PROBES
+      # MEASURED rather than of some other tab at the same URL.
       AGENT_BROWSER_SESSION: chat
+      # Left at agent-browser's own `core` plus tabs on purpose. The profiling
+      # commands (react, vitals, a11y, console, errors) live in its `react` and
+      # `debug` profiles, and `debug` also carries install, upgrade, doctor,
+      # dashboard, chat, plugins and diff — dozens of tools in context every
+      # turn to reach five. docker/mcp/inspect.mjs exposes the five instead.
+      AGENT_BROWSER_MCP_TOOLS: ${AGENT_BROWSER_MCP_TOOLS:-core,tabs}
       SUPABASE_MCP_URL: ${SUPABASE_MCP_URL:-}
       SUPABASE_MCP_KEY: ${SUPABASE_MCP_KEY:-}
       SUPABASE_MCP_TABLES: ${SUPABASE_MCP_TABLES:-}
@@ -140,6 +150,11 @@ services:
       # load, so they have to resolve in chat mode too.
       - ./docker/code-server.mjs:/usr/local/lib/code-server.mjs:ro
       - ./docker/next-app.mjs:/usr/local/lib/next-app.mjs:ro
+      # The profiling vocabulary. Imported by dev-runner.mjs AND by
+      # mcp/inspect.mjs, so both the bridge and the agent's tools compile a
+      # probe the same way — there is deliberately no second place that decides
+      # what agent-browser may be asked to do.
+      - ./docker/probes.mjs:/usr/local/lib/probes.mjs:ro
       - ./docker/mcp:/usr/local/lib/mcp:ro
 
     healthcheck:

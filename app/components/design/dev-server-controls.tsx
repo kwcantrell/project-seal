@@ -16,11 +16,15 @@ export function DevServerControls({
   onAction,
   showLogs,
   onToggleLogs,
+  showInspect,
+  onToggleInspect,
 }: {
   dev: DevStatus | null;
   onAction: (action: "start" | "stop" | "restart") => Promise<void>;
   showLogs: boolean;
   onToggleLogs: () => void;
+  showInspect: boolean;
+  onToggleInspect: () => void;
 }) {
   const state = dev?.running === true ? (dev.state ?? "idle") : "offline";
 
@@ -61,6 +65,12 @@ export function DevServerControls({
           Start
         </SmallButton>
       )}
+
+      {/* Beside Logs because they answer adjacent questions — what the SERVER
+          said, and what the PAGE is doing. */}
+      <SmallButton onClick={onToggleInspect}>
+        {showInspect ? "Hide inspect" : "Inspect"}
+      </SmallButton>
 
       <SmallButton onClick={onToggleLogs}>
         {showLogs ? "Hide logs" : "Logs"}

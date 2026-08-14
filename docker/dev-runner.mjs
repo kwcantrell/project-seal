@@ -13,6 +13,9 @@
  *     port even when it binds container-loopback
  *   - keeping the agent-browser dashboard alive, fronted by an L7 proxy that
  *     blocks its unauthenticated /api/exec
+ *   - PROFILING the running app through that same browser — vitals, React
+ *     renders, console, errors, a11y — for the drawer and for the agent's own
+ *     tools, which come through here so both see one result (see probes.mjs)
  *
  * WHY THE FORWARDERS EXIST: a published Docker port is DNATed to the
  * container's eth0 address, so a process bound to 127.0.0.1 inside the
@@ -33,7 +36,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createCodeServer } from "./code-server.mjs";
 import {
   createNextAppArgs,
@@ -42,6 +45,22 @@ import {
   readPackageJson,
   SCAFFOLD_DIR,
 } from "./next-app.mjs";
+import {
+  flowsFilePath,
+  flowStdin,
+  flowTimeoutMs,
+  needsReactHook,
+  normalizeFlow,
+  parseFlowOutput,
+  parseFlowsFile,
+  parseProbeOutput,
+  probeArgs,
+  probeTimeoutMs,
+  PROBES,
+  summarizeProbe,
+  upsertFlow,
+} from "./probes.mjs";
+import { dirname } from "node:path";
 import { rename, rm } from "node:fs/promises";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect as netConnect, createServer as createNetServer } from "node:net";
@@ -79,6 +98,17 @@ const LOG_MAX_TOTAL_BYTES = 512 * 1024;
 
 /** Re-check the dashboard daemon this often (it is a separate background process). */
 const DASHBOARD_CHECK_MS = 60_000;
+
+/**
+ * The agent-browser session everything shares — the MCP browser tools, the
+ * open-on-start below, and every probe. One session is the point: the dashboard
+ * tab is then a live view OF THE PAGE THE PROBES MEASURED, rather than of some
+ * other tab that happens to have the same URL.
+ */
+const BROWSER_SESSION = process.env.AGENT_BROWSER_SESSION ?? "chat";
+
+/** How long the Next MCP availability answer is trusted before re-probing. */
+const NEXT_MCP_TTL_MS = 30_000;
 
 function httpError(status, message, extra = {}) {
   const error = new Error(message);
@@ -897,6 +927,10 @@ export function createDesignRuntime({
         dev.state = "running";
         pushLog("dev", `dev server accepting connections on ${devPort}`);
         openInAgentBrowser();
+        // Asked once per start rather than per request: whether this repo
+        // exposes /_next/mcp is a property of how its dev server was started,
+        // and it decides what tools the agent's next turn is given.
+        void probeNextMcp();
       });
       probe.once("error", () => {
         probe.destroy();
@@ -945,15 +979,30 @@ export function createDesignRuntime({
 
   /**
    * Point Claude's browser session at the app, once per successful start. The
-   * MCP browser tools and this command share the same agent-browser session
-   * (AGENT_BROWSER_SESSION), so the dashboard's live viewport is already
-   * showing the app when the user first looks at it, and Claude's own
-   * browsing continues from there.
+   * MCP browser tools, every probe and this command share the same
+   * agent-browser session (BROWSER_SESSION), so the dashboard's live viewport
+   * is already showing the app when the user first looks at it, and Claude's
+   * own browsing continues from there.
+   *
+   * `--enable react-devtools` INJECTS THE HOOK BEFORE PAGE JS, which is the
+   * only time it can be done — React registers its renderer with whatever hook
+   * exists at that moment, so a page already loaded cannot be upgraded and
+   * `react tree` answers "No React renderer attached" forever. That is why this
+   * lives on the open path and why inspectReopen() exists: recovering costs a
+   * reload, and the UI should be able to offer it rather than showing a human
+   * the model's stack trace.
    */
   function openInAgentBrowser() {
     const child = spawn(
       "agent-browser",
-      ["--session", process.env.AGENT_BROWSER_SESSION ?? "chat", "open", `http://localhost:${devPort}`],
+      [
+        "--session",
+        BROWSER_SESSION,
+        "open",
+        `http://localhost:${devPort}`,
+        "--enable",
+        "react-devtools",
+      ],
       { env: childEnv(), stdio: ["ignore", "pipe", "pipe"], detached: true },
     );
     attachOutput(child, "browser");
@@ -972,6 +1021,15 @@ export function createDesignRuntime({
     dev.child = null;
     dev.exitCode = null;
 
+    // Everything the probes learned was about a page served by the process that
+    // is going away: an open render recording, whether the React hook attached,
+    // and whether this repo's dev server exposed /_next/mcp. The measurements
+    // themselves are kept — they are still the last true thing anyone saw, and
+    // the drawer stamps them with when they were taken.
+    inspect.recording = false;
+    inspect.reactHook = null;
+    nextMcp = { available: false, checkedAt: 0, checking: false };
+
     if (!child) return Promise.resolve(devStatus());
 
     return new Promise((resolve) => {
@@ -984,6 +1042,448 @@ export function createDesignRuntime({
       });
       killGroup(child);
     });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Profiling: probes run through Claude's browser                     */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * WHAT IS BEING MEASURED, said once here because it shapes everything below:
+   * the page in CLAUDE'S BROWSER, not the App-tab iframe. The two show the same
+   * URL and usually the same state, but they are different browser sessions —
+   * the dashboard's iframe is cross-origin to the page hosting it, so nothing
+   * there can be read, and the alternative (proxying the app through an L7 that
+   * injects an instrumentation script) means rewriting the user's HTML.
+   *
+   * So the probes measure the session the Browser tab already shows live, and
+   * every surface says so.
+   *
+   * ONE SLOT, for the same reason there is one session: agent-browser commands
+   * against a single session interleave badly — a `react renders stop` arriving
+   * between a `navigate` and its `vitals` reads a different page than the one
+   * that was asked about. The agent's own probes come through here too (see
+   * mcp/inspect.mjs), which is what makes that guarantee real rather than
+   * a convention the model is trusted to keep.
+   */
+  const inspect = {
+    /** Probe name currently running, or null. The whole mutual exclusion. */
+    running: null,
+    startedAt: 0,
+    /** Last result per read-probe: what the drawer renders on open. */
+    results: {},
+    /** Whether a react render recording is open, so the UI shows Stop. */
+    recording: false,
+    /**
+     * Whether the React DevTools hook was found. null until a react probe has
+     * been tried — "unknown" and "missing" need different words in the UI.
+     */
+    reactHook: null,
+  };
+
+  /**
+   * The small half of the profiling state, for the status everything polls.
+   *
+   * The drawer fetches the full results when it is open; this is what the page
+   * needs when it is CLOSED — enough to put a dot on the App tab and no more.
+   * Full results ride on a separate endpoint because a render profile is tens of
+   * kilobytes of report text, and the design page polls this one every two
+   * seconds while anything is in motion.
+   */
+  function inspectSummary() {
+    const errors = inspect.results.errors?.data?.count ?? null;
+    const violations = inspect.results.a11y?.data?.counts?.violations ?? null;
+    const consoleErrors = inspect.results.console?.data?.counts?.error ?? null;
+    const ranAt = Math.max(
+      0,
+      ...Object.values(inspect.results).map((result) => result.ranAt ?? 0),
+    );
+    return {
+      running: inspect.running,
+      recording: inspect.recording,
+      reactHook: inspect.reactHook,
+      nextMcp: nextMcpStatus(),
+      ranAt: ranAt || null,
+      pageErrors: errors,
+      consoleErrors,
+      a11yViolations: violations,
+      worstVital: inspect.results.vitals?.data?.vitals?.worst ?? null,
+    };
+  }
+
+  function inspectStatus() {
+    return {
+      running: inspect.running,
+      recording: inspect.recording,
+      reactHook: inspect.reactHook,
+      results: inspect.results,
+      flows: readFlows(),
+      nextMcp: nextMcpStatus(),
+      // The page probes actually address, so the drawer can say it rather than
+      // implying it profiled the iframe.
+      appUrl: `http://localhost:${devPort}`,
+      devState: dev.state,
+    };
+  }
+
+  /**
+   * Run one agent-browser invocation to completion.
+   *
+   * childEnv, not repoChildEnv: agent-browser is OUR tool, in the same class as
+   * the dashboard keepalive and the open-on-start above, not code that arrived
+   * with the repo. It drives the repo's app but it is not the repo's code.
+   */
+  function runAgentBrowser(args, { timeoutMs, stdin = null }) {
+    return new Promise((resolve, reject) => {
+      const child = spawn("agent-browser", ["--session", BROWSER_SESSION, ...args, "--json"], {
+        env: childEnv(),
+        stdio: [stdin === null ? "ignore" : "pipe", "pipe", "pipe"],
+        // Its own group, so a timeout kills the browser command and anything it
+        // spawned rather than orphaning it against the shared session.
+        detached: true,
+      });
+
+      let out = "";
+      let err = "";
+      // NOT attachOutput: a probe's stdout is its return value, and a vitals
+      // payload in the log drawer would bury the clone and dev output the
+      // drawer exists for. The COMMAND and its outcome are logged instead.
+      child.stdout.on("data", (chunk) => (out += chunk));
+      child.stderr.on("data", (chunk) => (err += chunk));
+
+      const timer = setTimeout(() => {
+        killGroup(child);
+        reject(httpError(504, `The probe took longer than ${Math.round(timeoutMs / 1000)}s and was stopped.`));
+      }, timeoutMs);
+      timer.unref();
+
+      child.on("error", (cause) => {
+        clearTimeout(timer);
+        reject(httpError(500, `Could not run agent-browser: ${cause.message}`));
+      });
+      child.on("close", () => {
+        clearTimeout(timer);
+        // The exit code is deliberately ignored in favour of the JSON envelope:
+        // agent-browser reports a failed probe as {"success":false,...} and
+        // exits non-zero for it, and the envelope carries the reason.
+        resolve({ out, err });
+      });
+
+      if (stdin !== null) {
+        child.stdin.end(stdin);
+      }
+    });
+  }
+
+  /** Claim the single slot, or throw the 409 that says what is holding it. */
+  function claimInspectSlot(label) {
+    if (inspect.running) {
+      throw httpError(
+        409,
+        `A "${inspect.running}" probe is already running in Claude's browser. Probes run one at a time.`,
+      );
+    }
+    inspect.running = label;
+    inspect.startedAt = Date.now();
+  }
+
+  function releaseInspectSlot() {
+    inspect.running = null;
+    inspect.startedAt = 0;
+  }
+
+  /** What probes.mjs needs from the outside world to build a URL. */
+  function probeContext() {
+    return { devPort };
+  }
+
+  /**
+   * Run one probe and record the result.
+   *
+   * Validation happens BEFORE the slot is claimed: a malformed request should
+   * not make a well-formed one wait, and it should not look like contention.
+   */
+  async function inspectRun(name, input = {}) {
+    let args;
+    try {
+      args = probeArgs(name, input, probeContext());
+    } catch (cause) {
+      throw httpError(400, cause.message);
+    }
+
+    if (dev.state !== "running") {
+      throw httpError(
+        409,
+        "The dev server is not running, so there is no app to profile. Press Start first.",
+      );
+    }
+
+    claimInspectSlot(name);
+    const startedAt = Date.now();
+    try {
+      pushLog("inspect", `agent-browser ${args.join(" ")}`);
+      const { out, err } = await runAgentBrowser(args, { timeoutMs: probeTimeoutMs(name) });
+      const parsed = parseProbeOutput(out || err);
+      const result = {
+        probe: name,
+        ok: parsed.ok,
+        error: parsed.error,
+        data: parsed.ok ? summarizeProbeSafely(name, parsed.data) : null,
+        ranAt: Date.now(),
+        ms: Date.now() - startedAt,
+      };
+
+      // The hook answer is the one piece of cross-probe state worth keeping: it
+      // decides whether the UI offers "reopen" or an error nobody can act on.
+      if (name.startsWith("react_")) {
+        inspect.reactHook = parsed.ok ? true : needsReactHook(parsed.error) ? false : inspect.reactHook;
+      }
+      if (name === "react_renders_start" && parsed.ok) inspect.recording = true;
+      if (name === "react_renders_stop") inspect.recording = false;
+
+      if (PROBES[name].reads) inspect.results[name] = result;
+      pushLog(
+        "inspect",
+        parsed.ok
+          ? `${name} ok in ${result.ms}ms`
+          : `${name} failed after ${result.ms}ms: ${parsed.error}`,
+      );
+      return result;
+    } finally {
+      releaseInspectSlot();
+    }
+  }
+
+  /** A summary that throws must not lose the probe that succeeded. */
+  function summarizeProbeSafely(name, data) {
+    try {
+      return summarizeProbe(name, data);
+    } catch (cause) {
+      pushLog("inspect", `could not summarize ${name}: ${cause.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * Run a flow: several steps, one browser round trip, one slot.
+   *
+   * This is the composable half — the agent writes "navigate, start recording,
+   * click, stop, read vitals" as one call rather than five, which is also the
+   * only way those five are guaranteed to address the same page.
+   */
+  async function inspectFlow({ steps, save = null, description = "" }) {
+    let stdin;
+    try {
+      stdin = flowStdin(steps, probeContext());
+    } catch (cause) {
+      throw httpError(400, cause.message);
+    }
+
+    if (dev.state !== "running") {
+      throw httpError(409, "The dev server is not running, so there is no app to profile.");
+    }
+
+    // Saved BEFORE the run, and only after it validated: a flow worth keeping is
+    // one that compiled, and a flow that fails at step 4 is exactly the one
+    // someone wants to edit and re-run.
+    let saved = null;
+    if (save) saved = saveFlow({ name: save, description, steps });
+
+    claimInspectSlot("flow");
+    const startedAt = Date.now();
+    try {
+      pushLog("inspect", `agent-browser batch (${steps.length} steps)`);
+      const { out, err } = await runAgentBrowser(["batch"], {
+        timeoutMs: flowTimeoutMs(steps),
+        stdin,
+      });
+      const parsed = parseFlowOutput(out || err);
+
+      // Each step's own summary, so a flow's vitals read exactly like a vitals
+      // probe's — and so a flow that ends in a measurement updates the drawer.
+      const results = parsed.steps.map((step, index) => {
+        const name = steps[index]?.step;
+        const data = step.ok && name ? summarizeProbeSafely(name, step.data) : null;
+        if (step.ok && name && PROBES[name]?.reads) {
+          inspect.results[name] = {
+            probe: name,
+            ok: true,
+            error: null,
+            data,
+            ranAt: Date.now(),
+            ms: null,
+            viaFlow: save ?? true,
+          };
+        }
+        return { ...step, probe: name ?? null, data };
+      });
+
+      if (steps.some((step) => step?.step === "react_renders_start")) inspect.recording = true;
+      if (steps.some((step) => step?.step === "react_renders_stop")) inspect.recording = false;
+
+      pushLog(
+        "inspect",
+        parsed.ok
+          ? `flow ok in ${Date.now() - startedAt}ms`
+          : `flow: ${parsed.error}`,
+      );
+      return { ok: parsed.ok, error: parsed.error, steps: results, saved, ms: Date.now() - startedAt };
+    } finally {
+      releaseInspectSlot();
+    }
+  }
+
+  /**
+   * Reload the app with the React DevTools hook injected — the recovery path
+   * for a session that was opened before this feature existed, or by the agent's
+   * own `agent_browser_open`, which has no reason to know about the hook.
+   */
+  async function inspectReopen() {
+    claimInspectSlot("reopen");
+    try {
+      pushLog("inspect", "reopening the app in Claude's browser with the React DevTools hook");
+      const { out, err } = await runAgentBrowser(
+        ["open", `http://localhost:${devPort}`, "--enable", "react-devtools"],
+        { timeoutMs: 60_000 },
+      );
+      const parsed = parseProbeOutput(out || err);
+      // Unknown again rather than true: the hook is present, but nothing has
+      // asked React whether it attached to it yet.
+      inspect.reactHook = parsed.ok ? null : inspect.reactHook;
+      inspect.recording = false;
+      if (!parsed.ok) throw httpError(502, parsed.error ?? "Could not reopen the app.");
+      return { ok: true };
+    } finally {
+      releaseInspectSlot();
+    }
+  }
+
+  /* ---- saved flows -------------------------------------------------- */
+
+  /**
+   * Flows live in the agent-home volume, NOT in the working copy.
+   *
+   * The working copy is emptied by every clone and every scaffold, and it is the
+   * user's repository besides — writing our own bookkeeping into a tree they are
+   * about to `git push` is not ours to do. /home/agent is a named volume, so a
+   * flow survives a container recreate, which is the lifetime a saved recipe
+   * should have.
+   */
+  const flowsFile = flowsFilePath(process.env.HOME);
+
+  function readFlows() {
+    try {
+      return parseFlowsFile(readFileSync(flowsFile, "utf8"), probeContext());
+    } catch {
+      // Missing is the common case and not a problem worth logging every poll.
+      return [];
+    }
+  }
+
+  function writeFlows(flows) {
+    mkdirSync(dirname(flowsFile), { recursive: true });
+    writeFileSync(flowsFile, JSON.stringify(flows, null, 2));
+  }
+
+  function saveFlow(input) {
+    let flow;
+    try {
+      flow = normalizeFlow(input, probeContext());
+    } catch (cause) {
+      throw httpError(400, cause.message);
+    }
+    try {
+      writeFlows(upsertFlow(readFlows(), flow));
+    } catch (cause) {
+      throw httpError(500, `Could not save the flow: ${cause.message}`);
+    }
+    pushLog("inspect", `saved flow "${flow.name}" (${flow.steps.length} steps)`);
+    return flow;
+  }
+
+  function deleteFlow(name) {
+    const flows = readFlows();
+    const remaining = flows.filter((flow) => flow.name !== name);
+    if (remaining.length === flows.length) throw httpError(404, `No saved flow named "${name}".`);
+    try {
+      writeFlows(remaining);
+    } catch (cause) {
+      throw httpError(500, `Could not delete the flow: ${cause.message}`);
+    }
+    return { deleted: name };
+  }
+
+  /** Run a saved flow by name. */
+  async function inspectRunSaved(name) {
+    const flow = readFlows().find((entry) => entry.name === name);
+    if (!flow) throw httpError(404, `No saved flow named "${name}".`);
+    return inspectFlow({ steps: flow.steps });
+  }
+
+  /* ---- Next.js dev-server MCP --------------------------------------- */
+
+  /**
+   * Next 16 mounts an MCP endpoint at /_next/mcp with no config flag — but only
+   * from `next dev`'s own router-server. A repo that serves Next from its own
+   * process (the `root-script` shape in next-app.mjs) never reaches that
+   * middleware: probing the default repo's live preview returns a plain 404.
+   *
+   * So this is DETECTED, never assumed. When it is there the agent gets a real
+   * source of build, type and runtime errors; when it is not, nothing is
+   * registered and the UI says which shape it is rather than reporting a broken
+   * tool.
+   */
+  let nextMcp = { available: false, checkedAt: 0, checking: false };
+
+  function nextMcpStatus() {
+    return { available: nextMcp.available, checkedAt: nextMcp.checkedAt || null };
+  }
+
+  /** The url to register with the CLI, or null. Read by bridge.mjs at spawn. */
+  function nextMcpUrl() {
+    return nextMcp.available ? `http://127.0.0.1:${devPort}/_next/mcp` : null;
+  }
+
+  async function probeNextMcp() {
+    if (nextMcp.checking) return;
+    if (Date.now() - nextMcp.checkedAt < NEXT_MCP_TTL_MS) return;
+    nextMcp.checking = true;
+    try {
+      const response = await fetch(`http://127.0.0.1:${devPort}/_next/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          // Streamable HTTP may answer as SSE; without this the server can 406.
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "seal-bridge", version: "1" },
+          },
+        }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      const available = response.ok;
+      if (available !== nextMcp.available) {
+        pushLog(
+          "inspect",
+          available
+            ? "Next.js dev tools detected at /_next/mcp — the agent gets build and runtime errors from the dev server"
+            : "no /_next/mcp on the dev server (this repo serves Next from its own process) — profiling falls back to the browser probes",
+        );
+      }
+      nextMcp.available = available;
+    } catch {
+      nextMcp.available = false;
+    } finally {
+      nextMcp.checkedAt = Date.now();
+      nextMcp.checking = false;
+    }
   }
 
   /* ------------------------------------------------------------------ */
@@ -1225,6 +1725,22 @@ export function createDesignRuntime({
     devStop,
     devStatus,
     logsAfter,
+    /* Profiling. inspectRun/inspectFlow are the only two that touch the
+       browser; everything else here reads or edits state. */
+    inspectStatus,
+    inspectRun,
+    inspectFlow,
+    inspectRunSaved,
+    inspectReopen,
+    saveFlow,
+    deleteFlow,
+    /**
+     * The Next dev server's own MCP endpoint, or null. Read by bridge.mjs when
+     * it builds the CLI's --mcp-config, which is why it is a function: the
+     * answer changes when the dev server restarts, and the next turn should get
+     * the current one.
+     */
+    nextMcpUrl,
     /**
      * Both state machines in one response.
      *
@@ -1238,7 +1754,13 @@ export function createDesignRuntime({
       // The code half deliberately omits the password: this response is polled
       // every couple of seconds and lands in the page's React state, while the
       // password is needed once, on request, from /code/status.
-      return { repo: await repoStatus(), dev: devStatus(), code: codeServer.status() };
+      return {
+        repo: await repoStatus(),
+        dev: devStatus(),
+        code: codeServer.status(),
+        // Small by construction — see inspectSummary.
+        inspect: inspectSummary(),
+      };
     },
     /** Non-null while the working copy is being replaced — turns must not run. */
     turnBlockReason() {

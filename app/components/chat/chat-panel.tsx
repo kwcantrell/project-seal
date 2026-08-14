@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { SandboxAuth } from "@/app/components/chat/sandbox-auth";
 import { TurnView } from "@/app/components/chat/turn-view";
 import { useChatStream } from "@/app/components/chat/use-chat-stream";
+import { onAskClaude } from "@/app/components/design/ask-claude";
 
 /**
  * The chat surface. Composition and input only — everything about the stream
@@ -29,6 +30,24 @@ export function ChatPanel() {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
+  const draftRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // The design surface's Inspect drawer hands findings over here — an
+  // accessibility violation, a console error, a render profile — as a prompt to
+  // edit and send. The two panes are siblings under a server component with no
+  // shared client state, so a DOM event is the whole mechanism; see
+  // design/ask-claude.ts for why it fills the box rather than sending.
+  //
+  // Appends rather than replaces: silently discarding something half-typed
+  // would be the worse failure of the two.
+  useEffect(
+    () =>
+      onAskClaude((prompt) => {
+        setDraft((existing) => (existing.trim() ? `${existing.trimEnd()}\n\n${prompt}` : prompt));
+        draftRef.current?.focus();
+      }),
+    [],
+  );
 
   // Autoscroll, but only while the user is already at the bottom. Yanking the
   // viewport back down while someone is reading earlier output is worse than
@@ -89,6 +108,7 @@ export function ChatPanel() {
 
       <div className="flex items-end gap-2 border-t border-black/10 pt-4 dark:border-white/15">
         <textarea
+          ref={draftRef}
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {

@@ -29,7 +29,8 @@
 
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, unlinkSync } from "node:fs";
 
 import { mcpServers } from "./mcp/servers.mjs";
 import { createDesignRuntime } from "./dev-runner.mjs";
@@ -91,6 +92,40 @@ function readTokenHash() {
   );
   return createHash("sha256").update(plaintext).digest();
 }
+
+/**
+ * The agent's profiling channel: a UNIX SOCKET carrying `/design/inspect*` and
+ * nothing else, behind its own per-boot credential.
+ *
+ * WHY A SOCKET AND NOT THE TCP PORT. entrypoint.sh drops agent-uid traffic to
+ * BRIDGE_PORT outright — "stop the agent reaching the bridge itself" — so the
+ * obvious implementation simply does not work, and the fix is emphatically not
+ * to punch a hole in that rule. A unix socket is not routed and iptables does
+ * not govern it, so the egress filter is left exactly as it was. (Found by
+ * running a turn: the tools connected, and every call returned `fetch failed`.)
+ *
+ * WHY NOT REUSE THE BRIDGE TOKEN. mcp/inspect.mjs calls back in here so its
+ * probes share the drawer's queue and its results. Handing it BRIDGE_TOKEN to
+ * do that would undo what PRIVATE_VARS exists for: that token starts TURNS,
+ * bypassing the host's mutex and its allowlist, and it was a verified leak
+ * before it was stripped.
+ *
+ * WHAT THIS IS NOT. It is not a boundary. The agent runs as this uid, and it
+ * can run `agent-browser` from its own shell regardless — profiling was never a
+ * capability being withheld. What this buys is that the credential we
+ * deliberately PUT IN THE MODEL'S TOOL CONFIG authorizes profiling and not
+ * turn-spawning, and that probes from both sides land in one queue. Same
+ * blast-radius reasoning as CODE_SERVER_PASSWORD.
+ */
+const INSPECT_TOKEN = randomBytes(32).toString("hex");
+const INSPECT_TOKEN_HASH = createHash("sha256").update(INSPECT_TOKEN).digest();
+
+/**
+ * Container-local and deliberately not in a volume: a stale socket file
+ * outliving its process is a confusing failure, and /tmp is emptied by a
+ * restart where /home/agent is not.
+ */
+const INSPECT_SOCKET = process.env.BRIDGE_INSPECT_SOCKET ?? "/tmp/seal-inspect.sock";
 
 /** Scratch, writable, and deliberately not the read-only /workspace mount. */
 const WORK_DIR = process.env.BRIDGE_WORK_DIR ?? "/work";
@@ -161,7 +196,13 @@ function cliArgs({ sessionId, resume }) {
     "bypassPermissions",
   ];
 
-  const servers = mcpServers();
+  // Evaluated per turn, which is what lets the answer change: a dev server that
+  // has since restarted may now expose /_next/mcp, or no longer.
+  const servers = mcpServers({
+    nextMcpUrl: design?.nextMcpUrl() ?? null,
+    inspectToken: INSPECT_TOKEN,
+    inspectSocket: INSPECT_SOCKET,
+  });
   if (Object.keys(servers).length > 0) {
     args.push("--mcp-config", JSON.stringify({ mcpServers: servers }));
   }
@@ -338,6 +379,14 @@ async function handleDesign(req, res) {
     json(res, 200, design.codeStatus());
     return;
   }
+  // The full profiling state — last result per probe, saved flows, whether the
+  // React hook is attached. Separate from /design/status because a render
+  // profile is tens of kilobytes of report text and that one is polled every
+  // couple of seconds; this is fetched only while the drawer is open.
+  if (req.method === "GET" && url.pathname === "/design/inspect") {
+    json(res, 200, design.inspectStatus());
+    return;
+  }
 
   if (req.method !== "POST") {
     json(res, 404, { error: "Not found." });
@@ -386,6 +435,34 @@ async function handleDesign(req, res) {
         return;
       }
       json(res, 200, design.codeStart());
+    } else if (url.pathname === "/design/inspect") {
+      // One probe. Deliberately NOT gated on `live` — profiling a page while the
+      // agent is mid-turn is the normal case, and the runner's single slot is
+      // what keeps two probes out of one browser session.
+      json(res, 200, await design.inspectRun(body.probe, body.input ?? {}));
+    } else if (url.pathname === "/design/inspect/flow") {
+      // Either an ad-hoc flow or a saved one by name.
+      json(
+        res,
+        200,
+        typeof body.run === "string"
+          ? await design.inspectRunSaved(body.run)
+          : await design.inspectFlow({
+              steps: body.steps,
+              save: typeof body.save === "string" ? body.save : null,
+              description: typeof body.description === "string" ? body.description : "",
+            }),
+      );
+    } else if (url.pathname === "/design/inspect/reopen") {
+      json(res, 200, await design.inspectReopen());
+    } else if (url.pathname === "/design/inspect/flows") {
+      json(
+        res,
+        200,
+        typeof body.delete === "string"
+          ? design.deleteFlow(body.delete)
+          : { saved: design.saveFlow(body.save ?? {}) },
+      );
     } else if (url.pathname === "/code/stop") {
       // Awaited: it resolves when the process is actually gone, which is what
       // makes a stop-then-start from the route safe to sequence.
@@ -671,6 +748,16 @@ function authorized(req) {
   return timingSafeEqual(createHash("sha256").update(given).digest(), TOKEN_HASH);
 }
 
+/**
+ * The profiling-only credential. Same constant-time shape as authorized() —
+ * both sides hashed to a fixed length, no early return.
+ */
+function authorizedForInspect(req) {
+  const given = req.headers["x-inspect-token"];
+  if (typeof given !== "string") return false;
+  return timingSafeEqual(createHash("sha256").update(given).digest(), INSPECT_TOKEN_HASH);
+}
+
 function json(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -932,6 +1019,37 @@ function runTurn(req, res, { prompt, sessionId, resume }) {
   child.stdin.end(prompt, "utf8");
 }
 
+/**
+ * The agent's profiling channel (see INSPECT_SOCKET).
+ *
+ * A separate server rather than a second address on the main one, because the
+ * two must not answer the same things: this one serves `/design/inspect*` and
+ * refuses everything else BEFORE dispatch, so there is no path from it to
+ * /turn, /repo/* or /code/status even if handleDesign grows a route later.
+ */
+const inspectServer =
+  design === null
+    ? null
+    : createServer((req, res) => {
+        if (!authorizedForInspect(req)) {
+          json(res, 401, { error: "Bad or missing inspect token." });
+          return;
+        }
+        if (!req.url?.startsWith("/design/inspect")) {
+          json(res, 404, { error: "Only the profiling endpoints are served here." });
+          return;
+        }
+        handleDesign(req, res);
+      });
+
+function removeInspectSocket() {
+  try {
+    unlinkSync(INSPECT_SOCKET);
+  } catch {
+    // Absent is the expected case on a clean boot.
+  }
+}
+
 /** Kill any live turn on shutdown rather than orphaning it in the container. */
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {
@@ -939,6 +1057,8 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
     // signal, and killGroup would throw on the placeholder.
     if (live && live !== PENDING) killGroup(live);
     design?.shutdown();
+    inspectServer?.close();
+    removeInspectSocket();
     process.exit(0);
   });
 }
@@ -952,7 +1072,27 @@ if (!TOKEN_HASH) {
 
 server.listen(PORT, HOST, async () => {
   console.log(`[bridge] listening on ${HOST}:${PORT} cwd=${WORK_DIR} repo=${REPO_DIR}`);
-  console.log(`[bridge] mcp servers: ${Object.keys(mcpServers()).join(", ") || "(none)"}`);
+  // The same arguments cliArgs() passes, so this line says what a turn would
+  // actually get. next-devtools is deliberately absent here even in design
+  // mode: it depends on a dev server that has not started yet, and is decided
+  // per turn.
+  const bootServers = mcpServers({ inspectToken: INSPECT_TOKEN, inspectSocket: INSPECT_SOCKET });
+  console.log(`[bridge] mcp servers: ${Object.keys(bootServers).join(", ") || "(none)"}`);
+
+  if (inspectServer) {
+    // A socket file left by a previous process would make bind fail with
+    // EADDRINUSE while nothing is listening on it.
+    removeInspectSocket();
+    inspectServer.listen(INSPECT_SOCKET, () => {
+      // Same uid as the agent, so this is hygiene rather than a boundary — but
+      // the default (0777 minus umask) is wider than anything here needs.
+      chmodSync(INSPECT_SOCKET, 0o600);
+      console.log(`[bridge] profiling socket on ${INSPECT_SOCKET} (/design/inspect only)`);
+    });
+    inspectServer.on("error", (cause) => {
+      console.error("[bridge] profiling socket unavailable:", cause.message);
+    });
+  }
 
   // Said at boot as well as on /health, because this is the one piece of state
   // that makes every turn fail instantly and says nothing useful when it does.

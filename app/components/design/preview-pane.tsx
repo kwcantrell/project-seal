@@ -12,6 +12,7 @@ import {
   LogDrawer,
 } from "@/app/components/design/dev-server-controls";
 import { usePoll, useEverTrue } from "@/app/components/design/hooks";
+import { InspectDrawer } from "@/app/components/design/inspect-drawer";
 import { RepoCard } from "@/app/components/design/repo-card";
 import { SmallButton } from "@/app/components/design/small-button";
 import {
@@ -77,10 +78,30 @@ export type ClonePayload = {
   requiresReplace?: boolean;
 };
 
+/**
+ * The small half of the profiling state — enough for the dot on the App tab and
+ * nothing more. The drawer fetches the full results separately, because a render
+ * profile is tens of kilobytes and this rides on the status everything polls.
+ */
+export type InspectSummary = {
+  running?: string | null;
+  recording?: boolean;
+  ranAt?: number | null;
+  pageErrors?: number | null;
+  consoleErrors?: number | null;
+  a11yViolations?: number | null;
+  worstVital?: "good" | "needs-improvement" | "poor" | null;
+};
+
 type Tab = "app" | "browser" | "code";
 
 /** Every half, as /api/design/status returns them. */
-type DesignStatus = { repo: RepoStatus; dev: DevStatus; code?: CodeStatus };
+type DesignStatus = {
+  repo: RepoStatus;
+  dev: DevStatus;
+  code?: CodeStatus;
+  inspect?: InspectSummary;
+};
 
 /** Poll cadence: fast while something is in motion, slow when it is not. */
 const ACTIVE_POLL_MS = 2_000;
@@ -90,8 +111,10 @@ export function PreviewPane() {
   const [repo, setRepo] = useState<RepoStatus | null>(null);
   const [dev, setDev] = useState<DevStatus | null>(null);
   const [code, setCode] = useState<CodeStatus | null>(null);
+  const [inspect, setInspect] = useState<InspectSummary | null>(null);
   const [tab, setTab] = useState<Tab>("app");
   const [showLogs, setShowLogs] = useState(false);
+  const [showInspect, setShowInspect] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Bumping the key is the reload button: same URL, fresh document.
@@ -129,6 +152,7 @@ export function PreviewPane() {
         setRepo(value.repo);
         setDev(value.dev);
         setCode(value.code ?? null);
+        setInspect(value.inspect ?? null);
       }
       return lastRef.current.value;
     } catch {
@@ -146,7 +170,10 @@ export function PreviewPane() {
         status?.repo?.cloning === true ||
         status?.dev?.state === "installing" ||
         status?.dev?.state === "starting" ||
-        status?.code?.state === "starting";
+        status?.code?.state === "starting" ||
+        // A probe in flight, including one the AGENT started: the App tab's dot
+        // is about to change and the drawer's buttons are disabled meanwhile.
+        Boolean(status?.inspect?.running);
       return active ? ACTIVE_POLL_MS : IDLE_POLL_MS;
     }, [refresh]),
   );
@@ -254,6 +281,7 @@ export function PreviewPane() {
       <div className="flex items-center gap-2 border-b border-black/10 px-4 py-2 dark:border-white/15">
         <TabButton active={tab === "app"} onClick={() => setTab("app")}>
           App
+          <HealthDot inspect={inspect} />
         </TabButton>
         <TabButton active={tab === "browser"} onClick={() => setTab("browser")}>
           Claude’s browser
@@ -270,6 +298,8 @@ export function PreviewPane() {
             onAction={devAction}
             showLogs={showLogs}
             onToggleLogs={() => setShowLogs((value) => !value)}
+            showInspect={showInspect}
+            onToggleInspect={() => setShowInspect((value) => !value)}
           />
           <SmallButton
             label="Reload"
@@ -295,6 +325,9 @@ export function PreviewPane() {
         </p>
       )}
 
+      {/* Both drawers sit above the preview rather than replacing it: the whole
+          point of profiling is to read the numbers WHILE looking at the app. */}
+      {showInspect && <InspectDrawer dev={dev} />}
       {showLogs && <LogDrawer />}
 
       {/* Preview area */}
@@ -347,13 +380,38 @@ function TabButton({
       onClick={onClick}
       className={
         active
-          ? "rounded-md bg-foreground px-3 py-1 text-xs font-medium text-background"
-          : "rounded-md px-3 py-1 text-xs font-medium text-foreground/60 transition-colors hover:bg-black/5 dark:hover:bg-white/5"
+          ? "flex items-center gap-1.5 rounded-md bg-foreground px-3 py-1 text-xs font-medium text-background"
+          : "flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium text-foreground/60 transition-colors hover:bg-black/5 dark:hover:bg-white/5"
       }
     >
       {children}
     </button>
   );
+}
+
+/**
+ * The always-on indicator: one dot on the App tab summarising what the last
+ * probe found.
+ *
+ * Deliberately shows NOTHING until something has been measured. Probes do not
+ * run on their own — a green dot on a page nobody has profiled would be a claim
+ * rather than a reading, and this surface has enough of those already. Once
+ * there is a measurement, red means the page threw, amber means it is slow or
+ * inaccessible, and green means the last look was clean.
+ */
+function HealthDot({ inspect }: { inspect: InspectSummary | null }) {
+  if (!inspect?.ranAt) return null;
+
+  const errors = (inspect.pageErrors ?? 0) + (inspect.consoleErrors ?? 0);
+  const warn = (inspect.a11yViolations ?? 0) > 0 || inspect.worstVital === "poor";
+
+  const [tone, title] = errors
+    ? ["bg-red-500", `${errors} error${errors === 1 ? "" : "s"} on the page — open Inspect`]
+    : warn
+      ? ["bg-amber-500", "Slow or inaccessible — open Inspect"]
+      : ["bg-emerald-500", "No errors in the last measurement"];
+
+  return <span className={`h-1.5 w-1.5 rounded-full ${tone}`} title={title} aria-label={title} />;
 }
 
 /** Mounts its iframe on first visibility and never unmounts it after. */
