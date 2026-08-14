@@ -198,7 +198,19 @@ function cliArgs({ sessionId, resume }) {
  * reachable by the agent, full stop — which is why the guidance there is to
  * scope the credential itself rather than to rely on the tool surface.
  */
-const PRIVATE_VARS = ["BRIDGE_TOKEN", "BRIDGE_PORT", "BRIDGE_BIND"];
+const PRIVATE_VARS = [
+  "BRIDGE_TOKEN",
+  "BRIDGE_PORT",
+  "BRIDGE_BIND",
+  // The code-server login. Blast-radius reduction rather than a boundary: the
+  // agent shares a uid with this process and could read /proc/<pid>/environ if
+  // it went looking (BRIDGE_TOKEN is the one variable that gets the digest
+  // treatment for exactly that reason). What this does buy is that the CLONED
+  // REPO's own code — its dev server, its postinstall scripts — is not simply
+  // handed the credential in its environment. code-server itself receives the
+  // password explicitly as PASSWORD, so stripping it here costs nothing.
+  "CODE_SERVER_PASSWORD",
+];
 
 function childEnv() {
   const env = { ...process.env };
@@ -270,6 +282,26 @@ const design =
         devProxyPort: Number(process.env.DEV_PROXY_PORT ?? 4873),
         dashPort: Number(process.env.AGENT_BROWSER_DASHBOARD_PORT ?? 4848),
         dashProxyPort: Number(process.env.DASHBOARD_PROXY_PORT ?? 4849),
+        code: {
+          // Opt-in separately from design mode: the binary is ~750MB and is
+          // installed into the agent-home volume by `npm run sandbox:code-install`,
+          // so defaulting it on would give most people a tab that only ever
+          // says "not installed".
+          enabled: process.env.ENABLE_CODE_SERVER === "1",
+          port: Number(process.env.CODE_SERVER_PORT ?? 4874),
+          // Optional. Unset means one is generated at boot and reported
+          // through /code/status — authenticated either way, never open.
+          password: process.env.CODE_SERVER_PASSWORD,
+          // Bare host:port, comma-separated. code-server 403s a websocket
+          // whose Origin does not match its own host, and the workbench IS a
+          // websocket, so the dashboard's origin has to be named here or the
+          // Code tab renders an empty editor shell.
+          trustedOrigins: (process.env.CODE_SERVER_TRUSTED_ORIGINS ?? "")
+            .split(",")
+            .map((origin) => origin.trim())
+            .filter(Boolean),
+          binary: process.env.CODE_SERVER_BIN,
+        },
         childEnv,
         killGroup,
       })
@@ -300,6 +332,12 @@ async function handleDesign(req, res) {
     json(res, 200, design.logsAfter(Number(url.searchParams.get("after") ?? 0)));
     return;
   }
+  // Carries the code-server password, which is why it is a separate endpoint
+  // rather than a field on the status everything polls.
+  if (req.method === "GET" && url.pathname === "/code/status") {
+    json(res, 200, design.codeStatus());
+    return;
+  }
 
   if (req.method !== "POST") {
     json(res, 404, { error: "Not found." });
@@ -328,6 +366,13 @@ async function handleDesign(req, res) {
       json(res, 200, design.devStart());
     } else if (url.pathname === "/dev/stop") {
       json(res, 200, await design.devStop());
+    } else if (url.pathname === "/code/start") {
+      // Recovery path, and the reason it exists: the binary is installed into
+      // a volume while the container is already running, so "install it, then
+      // press Start" must work without a restart.
+      json(res, 200, design.codeStart());
+    } else if (url.pathname === "/code/stop") {
+      json(res, 200, design.codeStop());
     } else {
       json(res, 404, { error: "Not found." });
     }
@@ -708,6 +753,7 @@ const server = createServer(async (req, res) => {
     design &&
     (req.url?.startsWith("/repo/") ||
       req.url?.startsWith("/dev/") ||
+      req.url?.startsWith("/code/") ||
       req.url?.startsWith("/design/"))
   ) {
     handleDesign(req, res);

@@ -106,6 +106,7 @@ RUN mkdir -p /work && chown agent:agent /work
 # `docker run` behaves the same as compose.
 COPY bridge.mjs /usr/local/lib/bridge.mjs
 COPY dev-runner.mjs /usr/local/lib/dev-runner.mjs
+COPY code-server.mjs /usr/local/lib/code-server.mjs
 COPY mcp /usr/local/lib/mcp
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh

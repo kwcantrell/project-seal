@@ -220,6 +220,37 @@ What changes, and the reasoning:
   unauthenticated `/api/exec`. `127.0.0.1:4849` is therefore an L7 proxy in
   the bridge that forwards everything, WebSockets included, except paths
   reaching `/api/exec`, which get a 403 before any bytes reach the dashboard.
+- **code-server is optional, and always authenticated.** `ENABLE_CODE_SERVER=1`
+  plus `npm run sandbox:code-install` puts VS Code on `127.0.0.1:4874`, opened
+  on the cloned repo. Unlike the two surfaces above it needs no forwarder — it
+  takes `--bind-addr` and binds `0.0.0.0` itself. It is the one thing here with
+  a real auth knob, and it uses it: `docker/code-server.mjs` has **no code path
+  that produces `--auth none`**. No password means no process. Leave
+  `CODE_SERVER_PASSWORD` empty and one is generated at boot and reported
+  through the authenticated `GET /code/status`; the Code tab's "Show password"
+  button is that endpoint.
+
+### Embedding code-server (three measured facts)
+
+All against 4.132.0, none of them documented upstream, each found by probing a
+running instance:
+
+1. It sends **no** `X-Frame-Options` and **no** `frame-ancestors`, so the iframe
+   itself is permitted.
+2. Its session cookie is `SameSite=Lax` with no `Secure` attribute, so a browser
+   withholds it from a **cross-site** frame. SameSite ignores the port, so what
+   matters is the hostname: a dashboard on `localhost:3000` can frame
+   `localhost:4874`, but framing `127.0.0.1:4874` gets a login form that accepts
+   the password and returns to the login form, with nothing in any log. The page
+   therefore derives the editor's URL from `window.location` rather than from a
+   fixed default (`lib/design/config.ts`), and `canEmbedCodeServer` falls back
+   to an open-in-a-new-tab card when someone overrides that with a mismatched
+   `NEXT_PUBLIC_CODE_SERVER_URL`.
+3. It **403s a WebSocket whose `Origin` does not match its own host:port** —
+   and the workbench is carried by that WebSocket, so without handling this the
+   tab renders an editor shell that never connects. `CODE_SERVER_TRUSTED_ORIGINS`
+   (default `localhost:3000,127.0.0.1:3000`) names the dashboard. It wants the
+   bare `host:port` form; the full-URL form was measured to still 403.
 
 Design-mode honest limits, on top of the standing ones below:
 
@@ -253,6 +284,16 @@ Design-mode honest limits, on top of the standing ones below:
   never a broad account token.
 - **Clones must come from public hosts.** The egress filter drops new
   connections to private ranges, so a git host on the LAN is unreachable.
+- **The editor's terminal is a shell in the sandbox.** That is the whole point
+  of having it, and it is also the largest surface in design mode — larger than
+  everything else here combined, because it needs no agent and no turn. It is
+  why `ENABLE_CODE_SERVER` is off by default and why the password has no
+  bypass. The password protects against *other local processes*, not against
+  the agent: the agent shares a uid with the bridge and already has a shell by
+  other means. `CODE_SERVER_PASSWORD` is stripped from the agent's and the
+  cloned repo's environments (`PRIVATE_VARS` in `bridge.mjs`), which is
+  blast-radius reduction, not a boundary — `/proc/<pid>/environ` is readable at
+  the same uid.
 - **Mode switches break `--resume`.** CLI transcripts are cwd-scoped, so
   conversations started in `/work` (chat mode) cannot resume from
   `/workspace/app`, and conversations survive repo *switches* while
@@ -261,7 +302,7 @@ Design-mode honest limits, on top of the standing ones below:
 ## Tests
 
 ```bash
-npm test              # fast, no container: parser replay, slot lifecycle, session derivation
+npm test              # fast, no container: parser replay, slot lifecycle, session derivation, code-server argv
 npm run test:integration   # needs the sandbox up
 ```
 

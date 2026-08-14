@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 
 /**
@@ -34,6 +35,21 @@ function containerEnvFlag(name) {
   } catch {
     return "";
   }
+}
+
+/**
+ * The bridge token, read from .env.local exactly as bridge.test.mjs does.
+ * Never passed into the container as an environment variable.
+ */
+function bridgeToken() {
+  const token = readFileSync(new URL("../../.env.local", import.meta.url), "utf8")
+    .split("\n")
+    .find((line) => line.startsWith("CLAUDE_BRIDGE_TOKEN="))
+    ?.slice("CLAUDE_BRIDGE_TOKEN=".length)
+    .trim()
+    .replace(/^["']|["']$/g, "");
+  assert.ok(token, "CLAUDE_BRIDGE_TOKEN must be set in .env.local");
+  return token;
 }
 
 /**
@@ -237,6 +253,97 @@ describe("#9 design mode", { skip: !designMode }, () => {
       { encoding: "utf8" },
     ).trim();
     assert.equal(status, "200", "the dashboard daemon is not answering through the proxy");
+  });
+
+  /**
+   * code-server (Stage 4). Skipped unless the running container has it turned
+   * on, because the binary lives in the agent-home volume and is installed
+   * separately (`npm run sandbox:code-install`).
+   *
+   * Everything here is about ONE property: the editor's integrated terminal is
+   * an unrestricted shell in the sandbox, on a host port, so it must never be
+   * reachable without authenticating.
+   */
+  describe("code-server", { skip: containerEnvFlag("ENABLE_CODE_SERVER") !== "1" }, () => {
+    const curl = (args) =>
+      execFileSync("curl", ["-s", "--max-time", "10", ...args], { encoding: "utf8" }).trim();
+
+    const status = (path) =>
+      curl(["-o", "/dev/null", "-w", "%{http_code}", `http://127.0.0.1:4874${path}`]);
+
+    it("sends an anonymous caller to the login page instead of the editor", () => {
+      // 302 → ./login is code-server's own answer for "not authenticated".
+      // A 200 here would mean the workbench — and its terminal — is open.
+      assert.equal(status("/"), "302");
+    });
+
+    it("serves the login page, so the redirect leads somewhere", () => {
+      assert.equal(status("/login"), "200");
+    });
+
+    it("refuses an anonymous websocket, which is where the terminal actually lives", () => {
+      // The workbench opens a websocket for its remote-agent connection; the
+      // terminal rides that, not the HTML. An HTTP-only check would pass
+      // against a build that authenticated pages and not sockets.
+      const code = curl([
+        "-o", "/dev/null", "-w", "%{http_code}",
+        "-H", "Connection: Upgrade", "-H", "Upgrade: websocket",
+        "-H", "Sec-WebSocket-Version: 13", "-H", "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==",
+        "http://127.0.0.1:4874/",
+      ]);
+      assert.notEqual(code, "101", "an unauthenticated websocket was upgraded");
+    });
+
+    it("is running with password auth and no open-access flag", () => {
+      const cmdline = inContainer(
+        "for p in $(ls /proc | grep -E '^[0-9]+$'); do " +
+          "c=$(tr '\\0' ' ' 2>/dev/null < /proc/$p/cmdline); " +
+          "case \"$c\" in *code-server*--bind-addr*) echo \"$c\";; esac; done",
+      ).trim();
+
+      assert.ok(cmdline, "code-server is not running inside the container");
+      assert.match(cmdline, /--auth password/, "code-server is not using password auth");
+      assert.doesNotMatch(cmdline, /--auth\s+none/, "code-server is running with auth disabled");
+      assert.match(cmdline, /--bind-addr 0\.0\.0\.0:4874/);
+    });
+
+    it("keeps the real password out of argv", async () => {
+      // /proc/<pid>/cmdline is world-readable and every process in this
+      // container shares a uid, so a password on the command line is a
+      // password the agent — and the repo's own dev server — can read.
+      //
+      // The password is read back from the bridge rather than from the
+      // container's environment: the supported default is a GENERATED one,
+      // which is never an environment variable at all, and a version of this
+      // check that only ran when CODE_SERVER_PASSWORD was set would silently
+      // do nothing in exactly the configuration most people run.
+      const response = await fetch("http://127.0.0.1:4871/code/status", {
+        headers: { "X-Bridge-Token": bridgeToken() },
+      });
+      assert.equal(response.status, 200);
+      const { password } = await response.json();
+      assert.ok(password, "code-server reported no password while running");
+
+      // Command substitution, so a pid that exits mid-loop is a silent miss
+      // rather than a shell redirection error on stderr.
+      const cmdline = inContainer(
+        "for p in $(ls /proc | grep -E '^[0-9]+$'); do " +
+          "c=$(tr '\\0' ' ' 2>/dev/null < /proc/$p/cmdline); echo \"$c\"; done",
+      );
+      assert.ok(
+        !cmdline.includes(password),
+        "the code-server password is readable from /proc/<pid>/cmdline",
+      );
+    });
+
+    it("opens the cloned repo and not the container's filesystem root", () => {
+      const cmdline = inContainer(
+        "for p in $(ls /proc | grep -E '^[0-9]+$'); do " +
+          "c=$(tr '\\0' ' ' 2>/dev/null < /proc/$p/cmdline); " +
+          "case \"$c\" in *code-server*--bind-addr*) echo \"$c\";; esac; done",
+      ).trim();
+      assert.match(cmdline, /\/workspace\/app/);
+    });
   });
 
   it("offers the git PAT to its own host and no other", () => {

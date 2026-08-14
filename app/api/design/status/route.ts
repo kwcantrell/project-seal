@@ -28,13 +28,17 @@ export async function GET(): Promise<Response> {
 
   // Flattened onto each half so the two keep the running/designMode contract
   // the UI already reads, without the caller having to merge anything.
-  const { running, designMode, error, repo, dev } = status as typeof status & {
+  const { running, designMode, error, repo, dev, code } = status as typeof status & {
     repo?: Record<string, unknown>;
     dev?: Record<string, unknown>;
+    code?: Record<string, unknown>;
   };
 
   return Response.json({
     repo: { cloned: false, ...(repo ?? {}), running, designMode, error },
     dev: { state: "idle", ...(dev ?? {}), running, designMode, error },
+    // Never carries the password — that is /api/design/code, fetched on
+    // request rather than polled.
+    code: { enabled: false, state: "idle", ...(code ?? {}), running, designMode },
   });
 }

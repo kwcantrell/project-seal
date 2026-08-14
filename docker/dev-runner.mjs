@@ -30,6 +30,7 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
+import { createCodeServer } from "./code-server.mjs";
 import { rm } from "node:fs/promises";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect as netConnect, createServer as createNetServer } from "node:net";
@@ -74,6 +75,7 @@ export function createDesignRuntime({
   devProxyPort,
   dashPort,
   dashProxyPort,
+  code = {},
   childEnv,
   killGroup,
 }) {
@@ -852,10 +854,38 @@ export function createDesignRuntime({
   });
 
   /* ------------------------------------------------------------------ */
+  /* code-server: the Code tab                                          */
+  /* ------------------------------------------------------------------ */
+
+  // Unlike the two forwarders above, this one publishes itself: code-server
+  // takes --bind-addr, so it binds 0.0.0.0 and needs nothing in front of it.
+  // What it does need is authentication, which is why the whole decision lives
+  // in a pure function next door rather than inline here.
+  const codeServer = createCodeServer({
+    enabled: code.enabled === true,
+    appDir,
+    port: code.port,
+    password: code.password,
+    trustedOrigins: code.trustedOrigins ?? [],
+    binary: code.binary,
+    pushLog,
+    childEnv,
+    killGroup,
+  });
+
+  // Started at boot when enabled, for the same reason the dashboard is: the
+  // tab should be usable when someone first opens it, not after a button.
+  if (code.enabled === true) codeServer.start();
+
+  /* ------------------------------------------------------------------ */
 
   return {
     repoStatus,
     repoClone,
+    codeStart: codeServer.start,
+    codeStop: codeServer.stop,
+    /** Includes the password — the caller must be authenticated. */
+    codeStatus: codeServer.statusWithPassword,
     devStart,
     devStop,
     devStatus,
@@ -870,7 +900,10 @@ export function createDesignRuntime({
      * second hop's worth of work to do.
      */
     async status() {
-      return { repo: await repoStatus(), dev: devStatus() };
+      // The code half deliberately omits the password: this response is polled
+      // every couple of seconds and lands in the page's React state, while the
+      // password is needed once, on request, from /code/status.
+      return { repo: await repoStatus(), dev: devStatus(), code: codeServer.status() };
     },
     /** Non-null while the working copy is being replaced — turns must not run. */
     turnBlockReason() {
@@ -883,6 +916,7 @@ export function createDesignRuntime({
       clearInterval(dashboardTimer);
       devForwarder.close();
       dashProxy.close();
+      codeServer.stop();
       if (dev.child) killGroup(dev.child);
     },
   };

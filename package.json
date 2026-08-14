@@ -20,6 +20,7 @@
     "sandbox:shell": "docker compose --env-file .env.local exec -u agent sandbox bash",
     "sandbox:build": "docker compose --env-file .env.local build sandbox",
     "sandbox:browser-install": "docker compose --env-file .env.local exec -u agent sandbox agent-browser install",
+    "sandbox:code-install": "docker compose --env-file .env.local exec -u agent sandbox sh -c 'curl -fsSL https://code-server.dev/install.sh | sh -s -- --method=standalone --prefix=$HOME/.local'",
     "sandbox:status": "docker compose --env-file .env.local exec -u agent sandbox claude auth status",
     "test:integration": "node --test scripts/verify/*.test.mjs"
   },

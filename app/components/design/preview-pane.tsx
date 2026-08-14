@@ -3,13 +3,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
+  CodePanel,
+  CodePassword,
+  type CodeStatus,
+} from "@/app/components/design/code-panel";
+import {
   DevServerControls,
   LogDrawer,
 } from "@/app/components/design/dev-server-controls";
 import { usePoll, useEverTrue } from "@/app/components/design/hooks";
 import { RepoCard } from "@/app/components/design/repo-card";
 import { SmallButton } from "@/app/components/design/small-button";
-import { AGENT_DASHBOARD_URL, DESIGN_APP_URL } from "@/lib/design/config";
+import {
+  AGENT_DASHBOARD_URL,
+  codeServerUrl,
+  DESIGN_APP_URL,
+} from "@/lib/design/config";
 
 /**
  * The right half of /dashboard/design: repo card, dev-server controls, log
@@ -56,10 +65,10 @@ export type ClonePayload = {
   requiresReplace?: boolean;
 };
 
-type Tab = "app" | "browser";
+type Tab = "app" | "browser" | "code";
 
-/** Both halves, as /api/design/status returns them. */
-type DesignStatus = { repo: RepoStatus; dev: DevStatus };
+/** Every half, as /api/design/status returns them. */
+type DesignStatus = { repo: RepoStatus; dev: DevStatus; code?: CodeStatus };
 
 /** Poll cadence: fast while something is in motion, slow when it is not. */
 const ACTIVE_POLL_MS = 2_000;
@@ -68,6 +77,7 @@ const IDLE_POLL_MS = 10_000;
 export function PreviewPane() {
   const [repo, setRepo] = useState<RepoStatus | null>(null);
   const [dev, setDev] = useState<DevStatus | null>(null);
+  const [code, setCode] = useState<CodeStatus | null>(null);
   const [tab, setTab] = useState<Tab>("app");
   const [showLogs, setShowLogs] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -75,6 +85,7 @@ export function PreviewPane() {
   // Bumping the key is the reload button: same URL, fresh document.
   const [appFrameKey, setAppFrameKey] = useState(0);
   const [browserFrameKey, setBrowserFrameKey] = useState(0);
+  const [codeFrameKey, setCodeFrameKey] = useState(0);
 
   // Once the dev server has been seen running, keep the app iframe mounted
   // through later state flaps (a restart briefly reads `starting`) so an HMR
@@ -105,6 +116,7 @@ export function PreviewPane() {
         lastRef.current = { text, value };
         setRepo(value.repo);
         setDev(value.dev);
+        setCode(value.code ?? null);
       }
       return lastRef.current.value;
     } catch {
@@ -121,7 +133,8 @@ export function PreviewPane() {
       const active =
         status?.repo?.cloning === true ||
         status?.dev?.state === "installing" ||
-        status?.dev?.state === "starting";
+        status?.dev?.state === "starting" ||
+        status?.code?.state === "starting";
       return active ? ACTIVE_POLL_MS : IDLE_POLL_MS;
     }, [refresh]),
   );
@@ -160,6 +173,26 @@ export function PreviewPane() {
     void refresh();
   }
 
+  async function codeAction(action: "start" | "stop" | "restart") {
+    setActionError(null);
+    try {
+      const response = await fetch("/api/design/code", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const payload = (await response.json()) as CodeStatus & { error?: string };
+      if (!response.ok) {
+        setActionError(payload.error ?? `Could not ${action} the editor.`);
+      } else {
+        setCode(payload);
+      }
+    } catch {
+      setActionError("Could not reach the server.");
+    }
+    void refresh();
+  }
+
   async function cloneRepo(
     url: string,
     replace: boolean,
@@ -182,6 +215,19 @@ export function PreviewPane() {
   const state = dev?.state ?? "idle";
   const showAppFrame = state === "running" || appEverRan;
 
+  // The Code tab's URL follows the page's own hostname (SameSite again — see
+  // lib/design/config.ts), so it is only knowable in the browser. Safe to read
+  // during render: `tab` starts on "app" and only a click can move it, so this
+  // branch is never taken on the server.
+  const openHref =
+    tab === "app"
+      ? DESIGN_APP_URL
+      : tab === "browser"
+        ? AGENT_DASHBOARD_URL
+        : typeof window === "undefined"
+          ? ""
+          : codeServerUrl(window.location);
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* Header: tabs + dev controls */}
@@ -192,8 +238,13 @@ export function PreviewPane() {
         <TabButton active={tab === "browser"} onClick={() => setTab("browser")}>
           Claude’s browser
         </TabButton>
+        <TabButton active={tab === "code"} onClick={() => setTab("code")}>
+          Code
+        </TabButton>
 
         <div className="ml-auto flex items-center gap-2">
+          {/* Only where it is the answer to a question someone is asking. */}
+          {tab === "code" && code?.state === "running" && <CodePassword />}
           <DevServerControls
             dev={dev}
             onAction={devAction}
@@ -202,18 +253,15 @@ export function PreviewPane() {
           />
           <SmallButton
             label="Reload"
-            onClick={() =>
-              tab === "app"
-                ? setAppFrameKey((k) => k + 1)
-                : setBrowserFrameKey((k) => k + 1)
-            }
+            onClick={() => {
+              if (tab === "app") setAppFrameKey((k) => k + 1);
+              else if (tab === "browser") setBrowserFrameKey((k) => k + 1);
+              else setCodeFrameKey((k) => k + 1);
+            }}
           >
             ⟳
           </SmallButton>
-          <SmallButton
-            href={tab === "app" ? DESIGN_APP_URL : AGENT_DASHBOARD_URL}
-            label="Open in a new tab"
-          >
+          <SmallButton href={openHref} label="Open in a new tab">
             Open ↗
           </SmallButton>
         </div>
@@ -249,6 +297,15 @@ export function PreviewPane() {
         <BrowserFrame
           visible={tab === "browser"}
           frameKey={browserFrameKey}
+        />
+
+        {/* Code tab: same deal — an editor that remounts loses its open files,
+            its cursor, and its terminal. */}
+        <CodeTab
+          visible={tab === "code"}
+          frameKey={codeFrameKey}
+          code={code}
+          onAction={codeAction}
         />
       </div>
     </div>
@@ -298,6 +355,34 @@ function BrowserFrame({
         className="h-full w-full border-0"
       />
     </div>
+  );
+}
+
+/**
+ * Mounts the Code tab on first visibility and never unmounts it after —
+ * remounting would drop the editor's websocket, and with it every open file
+ * and terminal. Deferring the first mount is also what keeps `window.location`
+ * safe to read inside CodePanel: nothing here renders on the server.
+ */
+function CodeTab({
+  visible,
+  frameKey,
+  code,
+  onAction,
+}: {
+  visible: boolean;
+  frameKey: number;
+  code: CodeStatus | null;
+  onAction: (action: "start" | "stop" | "restart") => Promise<void>;
+}) {
+  if (!useEverTrue(visible)) return null;
+  return (
+    <CodePanel
+      code={code}
+      visible={visible}
+      frameKey={frameKey}
+      onAction={onAction}
+    />
   );
 }
 

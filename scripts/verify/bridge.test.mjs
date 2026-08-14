@@ -256,7 +256,15 @@ describe("#10 design endpoints refuse anonymous callers", () => {
   // These hold in BOTH modes: the token check runs before the design routes
   // are even consulted, so chat mode answers 401 too — which is itself the
   // property under test (no new route weakened the front door).
-  for (const path of ["/repo/status", "/dev/status", "/dev/logs", "/design/status"]) {
+  for (const path of [
+    "/repo/status",
+    "/dev/status",
+    "/dev/logs",
+    "/design/status",
+    // Answers with the code-server password when one has been generated, so
+    // this one is not merely consistent — it is the response that matters most.
+    "/code/status",
+  ]) {
     it(`refuses ${path} without a token`, async () => {
       const { status } = await request(path);
       assert.equal(status, 401);

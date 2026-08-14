@@ -79,11 +79,44 @@ services:
       DESIGN_GIT_NAME: ${DESIGN_GIT_NAME:-Seal Design Agent}
       DESIGN_GIT_EMAIL: ${DESIGN_GIT_EMAIL:-seal-agent@localhost}
 
+      # code-server (the Code tab): a full VS Code on 4874, opened on the
+      # cloned repo.
+      #
+      # OFF BY DEFAULT, and separately from design mode, for two independent
+      # reasons. The binary is ~750MB and lives in the agent-home volume
+      # (image layers under /home/agent are masked at runtime, same as
+      # Chrome), so it must be installed first with
+      # `npm run sandbox:code-install`. And the editor's integrated terminal is
+      # an unrestricted shell in this container — a bigger surface than the
+      # rest of the design mode put together, and one worth opting into.
+      ENABLE_CODE_SERVER: ${ENABLE_CODE_SERVER:-0}
+      CODE_SERVER_PORT: "4874"
+
+      # Optional. Left empty, the bridge generates a password at boot and
+      # reports it through the authenticated /code/status — so the editor is
+      # ALWAYS password-authenticated. There is no `--auth none` path: an open
+      # code-server on a host port is an unauthenticated shell for any local
+      # process, which is a different class of thing from the tokenless
+      # dashboard proxy on 4849 (that one at least cannot exec).
+      CODE_SERVER_PASSWORD: ${CODE_SERVER_PASSWORD:-}
+
+      # The dashboard's own origin, in the bare host:port form code-server
+      # wants. It 403s any websocket whose Origin does not match its own host,
+      # and the editor's workbench rides a websocket — so without this the
+      # Code tab loads a shell that never connects. Both loopback spellings are
+      # trusted because either is one someone might type at :3000.
+      CODE_SERVER_TRUSTED_ORIGINS: ${CODE_SERVER_TRUSTED_ORIGINS:-localhost:3000,127.0.0.1:3000}
+
     # Loopback only, same reasoning as the bridge's 4871: these are
     # unauthenticated once on the host, and the host binding is the guard.
     ports:
       - "127.0.0.1:4873:4873"
       - "127.0.0.1:4849:4849"
+      # code-server. Published even when ENABLE_CODE_SERVER=0 — compose cannot
+      # publish a port conditionally, and nothing is listening in that case, so
+      # a connection is simply refused. Unlike the two above it needs no
+      # forwarder: code-server takes --bind-addr and binds 0.0.0.0 itself.
+      - "127.0.0.1:4874:4874"
 
     volumes:
       # The cloned design repo. Explicitly named so `docker volume rm
