@@ -16,6 +16,20 @@ export const DESIGN_APP_URL =
 export const AGENT_DASHBOARD_URL =
   process.env.NEXT_PUBLIC_AGENT_DASHBOARD_URL ?? "http://127.0.0.1:4849";
 
+/**
+ * What the Clone box comes up holding. A default, not a policy: it is the
+ * input's initial value and nothing else re-applies it, so typing over it
+ * clones something else with no ceremony.
+ *
+ * Paired with DEV_APP_PORT in compose.design.yml — that is the port this repo's
+ * dev server listens on, and the two only agree because they were set together.
+ * Pointing this at a repo whose dev server uses a different port means changing
+ * both.
+ */
+export const DEFAULT_REPO_URL =
+  process.env.NEXT_PUBLIC_DESIGN_REPO_URL ??
+  "https://github.com/kwcantrell/autologger-2";
+
 /** Published by compose.design.yml on host loopback. */
 const CODE_SERVER_PORT = process.env.NEXT_PUBLIC_CODE_SERVER_PORT ?? "4874";
 

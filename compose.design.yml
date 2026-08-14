@@ -50,11 +50,18 @@ services:
       # whenever the cloned repo legitimately carries a .env file.
       BRIDGE_WORK_DIR: /workspace/app
 
-      # The dev server is told PORT=4872 (plus HOSTNAME/HOST=0.0.0.0). The
+      # The dev server is told PORT=8787 (plus HOSTNAME/HOST=0.0.0.0). The
       # bridge's own L4 forwarder on 4873 is what gets published — a dev server
       # that ignores HOSTNAME and binds loopback is still reachable through it,
       # because the forwarder connects over container-local loopback.
-      DEV_APP_PORT: "4872"
+      #
+      # 8787 rather than the bridge's own 4872 default because it is what the
+      # default repo (see NEXT_PUBLIC_DESIGN_REPO_URL) listens on when PORT is
+      # unset, so its logs, its README and this file agree on one number. Any
+      # dev server that honors PORT is unaffected by the choice; one that
+      # hardcodes its own port needs THIS set to that port, or the forwarder
+      # and the health poll watch a port nothing ever binds.
+      DEV_APP_PORT: "8787"
       DEV_PROXY_PORT: "4873"
 
       # agent-browser's bundled observability dashboard (live viewport of the

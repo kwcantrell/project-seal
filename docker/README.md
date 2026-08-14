@@ -208,7 +208,8 @@ What changes, and the reasoning:
   credential helper that reads the environment) or `docker cp`. Removing the
   volume discards unpushed work, which is why it has an explicit name.
 - **The dev server is bridge-managed.** `POST /dev/start` installs dependencies
-  when needed and runs `npm run dev` with `PORT=4872 HOSTNAME=0.0.0.0`; state,
+  when needed and runs `npm run dev` with `PORT=$DEV_APP_PORT HOSTNAME=0.0.0.0`
+  (`compose.design.yml` sets 8787, matching the default repo); state,
   exit codes and a shared log buffer come back over `GET /dev/status` and
   `GET /dev/logs`. The published port `127.0.0.1:4873` is an L4 splice inside
   the bridge, so a dev server that ignores `HOSTNAME` and binds loopback is

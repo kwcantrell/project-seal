@@ -544,11 +544,11 @@ export function createDesignRuntime({
     // child's close (or a 5s cap), not on the port going quiet.
     //
     // Spawning into that window is how Restart lands the app on the WRONG
-    // PORT — dev servers auto-increment when PORT is taken, so it would come
-    // up on 4873, which is the forwarder's own published port, while the
-    // health poll and the forwarder both still watch 4872. The surface then
-    // sits in "starting" forever, and the only clue is a log line blaming the
-    // repo's dev script for a race this runner created.
+    // PORT — dev servers auto-increment when PORT is taken, so it comes up one
+    // past devPort while the health poll and the forwarder both still watch
+    // devPort itself. The surface then sits in "starting" forever, and the only
+    // clue is a log line blaming the repo's dev script for a race this runner
+    // created.
     if (!(await waitForDevPortFree())) {
       pushLog(
         "dev",

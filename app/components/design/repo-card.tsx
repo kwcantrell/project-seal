@@ -3,6 +3,7 @@
 import { useState } from "react";
 
 import type { ClonePayload, RepoStatus } from "@/app/components/design/preview-pane";
+import { DEFAULT_REPO_URL } from "@/lib/design/config";
 
 /**
  * What is cloned at /workspace/app, and the way to clone something else.
@@ -21,7 +22,12 @@ export function RepoCard({
   repo: RepoStatus | null;
   onClone: (url: string, replace: boolean) => Promise<ClonePayload>;
 }) {
-  const [url, setUrl] = useState("");
+  // Prefilled, so the common case is one click. Cleared rather than restored
+  // after a successful clone: the box is then empty next to a summary naming
+  // what was just cloned, which reads as "done" — where the URL sitting there
+  // again beside an enabled button reads as "not done yet", one click from a
+  // replace prompt for the repo you already have.
+  const [url, setUrl] = useState(DEFAULT_REPO_URL);
   const [error, setError] = useState<string | null>(null);
   const [confirmingReplace, setConfirmingReplace] = useState(false);
   const [submitting, setSubmitting] = useState(false);
