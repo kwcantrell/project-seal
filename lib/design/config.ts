@@ -35,6 +35,13 @@ const CODE_SERVER_PORT = process.env.NEXT_PUBLIC_CODE_SERVER_PORT ?? "4874";
  * NEXT_PUBLIC_CODE_SERVER_URL still wins, for anyone fronting the port
  * themselves — hence canEmbedCodeServer below, which re-checks the property
  * this derivation guarantees.
+ *
+ * The SCHEME is followed too, which is the right guess rather than a certain
+ * one: code-server on the published port speaks plain HTTP, but a browser will
+ * not frame http:// content inside an https:// page anyway, so guessing http
+ * there would trade a reachable-but-blocked frame for an unreachable one.
+ * Serving the dashboard over TLS means terminating TLS in front of the editor
+ * too, and pointing NEXT_PUBLIC_CODE_SERVER_URL at that.
  */
 export function codeServerUrl(location: {
   protocol: string;
@@ -58,9 +65,24 @@ export function canEmbedCodeServer(
   url: string,
 ): boolean {
   if (!pageHostname) return false;
+  const hostname = hostnameOf(url);
+  return hostname !== null && hostname === pageHostname;
+}
+
+/**
+ * The hostname of a URL, or null if it is not one.
+ *
+ * Every caller here is on the path that runs *because* the URL may be
+ * unparseable — an explicit NEXT_PUBLIC_CODE_SERVER_URL is the only way to get
+ * one, and `127.0.0.1:4874` is the likely typo, since the neighbouring
+ * CODE_SERVER_TRUSTED_ORIGINS setting genuinely wants that bare form. A bare
+ * `new URL()` in the code that explains the problem throws while explaining
+ * it, which replaces the tab with an error boundary.
+ */
+export function hostnameOf(url: string): string | null {
   try {
-    return new URL(url).hostname === pageHostname;
+    return new URL(url).hostname;
   } catch {
-    return false;
+    return null;
   }
 }

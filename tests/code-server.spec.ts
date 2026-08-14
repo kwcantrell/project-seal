@@ -1,10 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+import net from "node:net";
 
-import { canEmbedCodeServer, codeServerUrl } from "@/lib/design/config";
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  canEmbedCodeServer,
+  codeServerUrl,
+  hostnameOf,
+} from "@/lib/design/config";
 // Relative, not the `@` alias: this is a plain Node module that runs inside
 // the container, not part of the Next module graph.
 import {
   codeServerPlan as planRaw,
+  createCodeServer as createRaw,
   randomPassword,
 } from "../docker/code-server.mjs";
 
@@ -22,6 +30,14 @@ type Plan = {
 };
 
 const codeServerPlan = planRaw as (input: unknown) => Plan;
+
+type Supervisor = {
+  start: () => { state: string };
+  stop: () => Promise<{ state: string }>;
+  status: () => { state: string; reason: string | null };
+};
+
+const createCodeServer = createRaw as (input: unknown) => Supervisor;
 
 /**
  * code-server puts a full VS Code — including an integrated terminal — on a
@@ -164,6 +180,149 @@ describe("codeServerPlan", () => {
   });
 });
 
+/**
+ * The supervising half. These use a fake child process and REAL sockets: every
+ * property under test is about timing between a process and a listening port,
+ * and a fake port would only assert that the fake agrees with the code.
+ *
+ * Each case below is a failure mode found in review, not a hypothetical.
+ */
+describe("createCodeServer", () => {
+  const openSockets: net.Server[] = [];
+  const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  afterEach(() => {
+    for (const server of openSockets.splice(0)) server.close();
+  });
+
+  /** Occupies a port for real, so the port-free wait has something to wait for. */
+  function occupy(port: number) {
+    const server = net.createServer();
+    openSockets.push(server);
+    return new Promise<net.Server>((resolve) => {
+      server.listen(port, "127.0.0.1", () => resolve(server));
+    });
+  }
+
+  function fakeChild() {
+    const child = new EventEmitter() as EventEmitter & {
+      pid: number;
+      exitCode: number | null;
+      signalCode: string | null;
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+    };
+    child.pid = 4242;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    return child;
+  }
+
+  function harness(overrides: Record<string, unknown> = {}) {
+    const spawned: string[][] = [];
+    const child = (overrides.child as ReturnType<typeof fakeChild>) ?? fakeChild();
+    const server = createCodeServer({
+      enabled: true,
+      appDir: "/tmp",
+      port: 45871,
+      password: "a-real-password",
+      trustedOrigins: [],
+      // Any executable path that exists: resolveBinary only checks presence.
+      binary: "/bin/true",
+      pushLog: () => {},
+      childEnv: () => ({}),
+      killGroup: (target: { exitCode: number | null } & EventEmitter) => {
+        target.exitCode = 0;
+        target.emit("close", 0);
+      },
+      spawn: (command: string, args: string[]) => {
+        spawned.push([command, ...args]);
+        return child;
+      },
+      healthTimeoutMs: 400,
+      portFreeTimeoutMs: 400,
+      ...overrides,
+    });
+    return { server, spawned, child };
+  }
+
+  it("waits for the port to be free before spawning, instead of racing EADDRINUSE", async () => {
+    // The failure this prevents: stop() sends SIGTERM and returns, the caller
+    // immediately starts again, and the new process cannot bind because the
+    // old one has not finished exiting. Its sibling in dev-runner.mjs already
+    // had waitForDevPortFree for exactly this; this one did not.
+    const port = 45872;
+    const listener = await occupy(port);
+    const { server, spawned } = harness({ port, portFreeTimeoutMs: 4_000 });
+
+    server.start();
+    await delay(300);
+    expect(spawned, "spawned while the port was still held").toHaveLength(0);
+
+    listener.close();
+    const deadline = Date.now() + 3_000;
+    while (spawned.length === 0 && Date.now() < deadline) await delay(50);
+    expect(spawned).toHaveLength(1);
+  });
+
+  it("reaches a terminal state when it never binds, rather than `starting` forever", async () => {
+    // The health poll used to just stop and return on its deadline, leaving
+    // the state machine in `starting` — where the UI hides Start and offers no
+    // Stop, so the tab was unrecoverable without restarting the container.
+    const { server } = harness({ port: 45873 });
+    server.start();
+
+    const deadline = Date.now() + 4_000;
+    while (server.status().state === "starting" && Date.now() < deadline) {
+      await delay(50);
+    }
+    expect(server.status().state).toBe("exited");
+    expect(server.status().reason).toBe("timeout");
+  });
+
+  it("does not call a foreign listener its own, when its process is already dead", async () => {
+    // The health probe only asks "is something accepting on this port?". During
+    // a restart that something can be the DYING previous instance — or, here,
+    // anything else on the port. Reporting `running` for a process that has
+    // exited puts an iframe in front of a port that is about to refuse.
+    const port = 45874;
+    await occupy(port);
+    const child = fakeChild();
+    child.exitCode = 0; // died; its `close` event has not been delivered yet
+
+    const { server } = harness({ port, child, healthTimeoutMs: 5_000 });
+    server.start();
+    await delay(1_200);
+
+    expect(server.status().state).not.toBe("running");
+  });
+
+  it("stop() resolves only once the process is actually gone", async () => {
+    const child = fakeChild();
+    const { server } = harness({
+      port: 45875,
+      child,
+      killGroup: (target: { exitCode: number | null } & EventEmitter) => {
+        // A process that takes a moment to honour SIGTERM — the whole reason
+        // the caller needs something to await.
+        setTimeout(() => {
+          target.exitCode = 0;
+          target.emit("close", 0);
+        }, 200);
+      },
+    });
+
+    server.start();
+    await delay(100);
+    const before = Date.now();
+    await server.stop();
+    expect(Date.now() - before).toBeGreaterThanOrEqual(150);
+    expect(child.exitCode).toBe(0);
+  });
+});
+
 describe("randomPassword", () => {
   it("is long enough to be worth generating", () => {
     // Only ever used when no password was configured, so it is never typed
@@ -238,5 +397,28 @@ describe("canEmbedCodeServer", () => {
     // A card with a working link beats an iframe that silently loops.
     expect(canEmbedCodeServer("localhost", "not a url")).toBe(false);
     expect(canEmbedCodeServer("", "http://localhost:4874")).toBe(false);
+  });
+});
+
+describe("hostnameOf", () => {
+  /**
+   * Exists because the fallback card needs the editor's hostname to explain
+   * itself, and it is reached PRECISELY when the URL may be unparseable. The
+   * card used to build that sentence with a bare `new URL(url)`, so the one
+   * input that guarantees the card is shown — a malformed
+   * NEXT_PUBLIC_CODE_SERVER_URL — also threw during render and replaced the
+   * whole tab with an error boundary.
+   */
+  it("reads the hostname out of a real URL", () => {
+    expect(hostnameOf("http://localhost:4874")).toBe("localhost");
+    expect(hostnameOf("https://box.example:4874")).toBe("box.example");
+  });
+
+  it("returns null instead of throwing on the inputs that reach it", () => {
+    // `127.0.0.1:4874` is the likely mistake: it is the bare host:port form the
+    // neighbouring CODE_SERVER_TRUSTED_ORIGINS setting actually wants.
+    expect(hostnameOf("127.0.0.1:4874")).toBeNull();
+    expect(hostnameOf("not a url")).toBeNull();
+    expect(hostnameOf("")).toBeNull();
   });
 });

@@ -310,6 +310,31 @@ export function createDesignRuntime({
     // not a state worth reasoning about.
     await devStop();
 
+    // Neither is an EDITOR open on it. code-server holds appDir as its cwd and
+    // its opened folder, and its integrated terminal can hold whatever a human
+    // left running in it. A single autosave or `npm` command landing between
+    // the rm loop below and the leftover check turns an explicitly confirmed
+    // replace into "Could not empty the working copy" with the tree already
+    // half-deleted — the exact failure the dev-server stop above exists to
+    // prevent. stop() resolves only once the process is gone, so this is a
+    // real barrier rather than a signal.
+    const editorWasRunning = codeServer.status().state === "running";
+    if (editorWasRunning) {
+      pushLog("clone", "stopping the editor while the working copy is replaced");
+      await codeServer.stop();
+    }
+
+    try {
+      await cloneInto(parsed, branchRef);
+    } finally {
+      // Restored whether or not the clone succeeded: on failure the directory
+      // is empty or partial, and an editor open on it is still the surface the
+      // user needs to see what happened.
+      if (editorWasRunning) codeServer.start();
+    }
+  }
+
+  async function cloneInto(parsed, branchRef) {
     pushLog("clone", `cloning ${parsed.toString()}${branchRef ? ` (${branchRef})` : ""}`);
 
     // The directory is listed HERE, after the stop — not reused from

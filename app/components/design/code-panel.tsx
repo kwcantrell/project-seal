@@ -3,7 +3,11 @@
 import { useState } from "react";
 
 import { SmallButton } from "@/app/components/design/small-button";
-import { canEmbedCodeServer, codeServerUrl } from "@/lib/design/config";
+import {
+  canEmbedCodeServer,
+  codeServerUrl,
+  hostnameOf,
+} from "@/lib/design/config";
 
 /**
  * The Code tab: VS Code (code-server) opened on the cloned repo.
@@ -37,6 +41,9 @@ export function CodePanel({
   const url = typeof window === "undefined" ? "" : codeServerUrl(window.location);
   const embeddable = url !== "" && canEmbedCodeServer(window.location.hostname, url);
   const state = code?.state ?? "idle";
+  // Where the page itself is, so the card can name both sides of a mismatch
+  // instead of guessing which loopback spelling to suggest.
+  const pageHost = typeof window === "undefined" ? "" : window.location.host;
 
   if (state === "running" && embeddable) {
     return (
@@ -59,6 +66,7 @@ export function CodePanel({
       <CodeCard
         code={code}
         url={url}
+        pageHost={pageHost}
         embeddable={embeddable}
         onAction={onAction}
       />
@@ -70,16 +78,22 @@ export function CodePanel({
 function CodeCard({
   code,
   url,
+  pageHost,
   embeddable,
   onAction,
 }: {
   code: CodeStatus | null;
   url: string;
+  pageHost: string;
   embeddable: boolean;
   onAction: (action: "start" | "stop" | "restart") => Promise<void>;
 }) {
   const state = code?.state ?? "idle";
   const reason = code?.reason ?? null;
+  // null when NEXT_PUBLIC_CODE_SERVER_URL is set to something that is not a
+  // URL — which is one of the reasons this card is on screen, so it must not
+  // be parsed with anything that throws.
+  const editorHost = hostnameOf(url);
 
   let title: string;
   let detail: string;
@@ -98,17 +112,25 @@ function CodeCard({
     title = "The editor has no password";
     detail =
       "It will not start unauthenticated. Set CODE_SERVER_PASSWORD in .env.local, or leave it empty to have one generated at boot.";
+  } else if (editorHost === null) {
+    // Checked before the state branches: with an unparseable URL there is
+    // nothing to frame and nothing to link to, whatever the editor is doing.
+    title = "NEXT_PUBLIC_CODE_SERVER_URL is not a valid URL";
+    detail = `It is set to “${url}”. It needs a scheme — http://host:port. (The bare host:port form is what CODE_SERVER_TRUSTED_ORIGINS wants, not this.) Unset it and the page derives the right URL from its own address.`;
   } else if (state === "starting") {
     title = "Starting the editor…";
     detail = "code-server takes a few seconds to accept connections. Open Logs to watch.";
   } else if (state === "exited") {
     title = "The editor exited";
-    detail = "Check Logs for its own message, then press Start.";
+    detail =
+      reason === "timeout"
+        ? "It started but never accepted a connection. Check Logs for its own message, then press Start."
+        : "Check Logs for its own message, then press Start.";
   } else if (state === "running" && !embeddable) {
     // The one case where everything works and the frame still cannot: the
     // session cookie would be third-party here.
     title = "The editor is running, but cannot be framed from this address";
-    detail = `Its login cookie is SameSite=Lax, so it is only sent to a frame served from the same hostname as this page. Open it in a new tab, or browse this dashboard at ${new URL(url).hostname === "localhost" ? "127.0.0.1:3000" : "localhost:3000"} to match.`;
+    detail = `Its login cookie is SameSite=Lax, so it is only sent to a frame served from the same hostname as this page. This page is on ${pageHost || "another host"} and the editor is on ${editorHost}. Open it in a new tab, or serve the dashboard from ${editorHost} to match.`;
   } else {
     title = "The editor is not running";
     detail = "Press Start to open VS Code on the cloned repo.";
@@ -123,7 +145,13 @@ function CodeCard({
           {state !== "starting" && code?.enabled !== false && (
             <SmallButton onClick={() => void onAction("start")}>Start</SmallButton>
           )}
-          {state === "running" && (
+          {/* Reachable at last: `starting` and `running` previously offered no
+              control at all, so a wedged editor could only be recovered by
+              restarting the container. */}
+          {(state === "running" || state === "starting") && (
+            <SmallButton onClick={() => void onAction("stop")}>Stop</SmallButton>
+          )}
+          {state === "running" && editorHost !== null && (
             <SmallButton href={url} label="Open the editor in a new tab">
               Open ↗
             </SmallButton>

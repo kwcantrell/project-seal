@@ -116,7 +116,14 @@ services:
       # publish a port conditionally, and nothing is listening in that case, so
       # a connection is simply refused. Unlike the two above it needs no
       # forwarder: code-server takes --bind-addr and binds 0.0.0.0 itself.
-      - "127.0.0.1:4874:4874"
+      #
+      # The HOST side is a variable because the guest side being idle is no
+      # comfort here: if anything else on the host already holds 4874, the bind
+      # fails and takes the WHOLE sandbox service down with it — breaking
+      # `npm run design:up` for someone who never turned this feature on. Move
+      # it with CODE_SERVER_HOST_PORT, and set NEXT_PUBLIC_CODE_SERVER_PORT to
+      # match so the page looks for it where it now is.
+      - "127.0.0.1:${CODE_SERVER_HOST_PORT:-4874}:4874"
 
     volumes:
       # The cloned design repo. Explicitly named so `docker volume rm

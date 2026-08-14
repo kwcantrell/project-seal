@@ -372,7 +372,9 @@ async function handleDesign(req, res) {
       // press Start" must work without a restart.
       json(res, 200, design.codeStart());
     } else if (url.pathname === "/code/stop") {
-      json(res, 200, design.codeStop());
+      // Awaited: it resolves when the process is actually gone, which is what
+      // makes a stop-then-start from the route safe to sequence.
+      json(res, 200, await design.codeStop());
     } else {
       json(res, 404, { error: "Not found." });
     }

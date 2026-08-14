@@ -40,6 +40,12 @@ import { connect as netConnect } from "node:net";
 /** How long to wait for the editor to start accepting connections. */
 const HEALTH_TIMEOUT_MS = 90_000;
 
+/** How long a restart waits for the previous instance to release the port. */
+const PORT_FREE_TIMEOUT_MS = 10_000;
+
+/** How long stop() waits for the process group to actually die. */
+const STOP_TIMEOUT_MS = 5_000;
+
 /**
  * A password nobody has to type from memory, so there is no reason to make it
  * short or memorable. Alphanumeric only: it travels through a shell-quoted
@@ -140,6 +146,12 @@ export function createCodeServer({
   pushLog,
   childEnv,
   killGroup,
+  // Injected so the supervision rules — wait for the port, give up on a
+  // deadline, never mistake a foreign listener for your own child — are
+  // testable against a fake process and a real socket.
+  spawn: spawnProcess = spawn,
+  healthTimeoutMs = HEALTH_TIMEOUT_MS,
+  portFreeTimeoutMs = PORT_FREE_TIMEOUT_MS,
 }) {
   // Generated when unconfigured, so the out-of-the-box posture is
   // "authenticated with a password you can read in the UI" rather than either
@@ -213,8 +225,35 @@ export function createCodeServer({
     state.value = "starting";
     state.reason = null;
 
+    // Fire and forget: the caller gets the state machine, the log buffer gets
+    // the story. Same shape as the dev runner's startSequence.
+    startSequence(mine, plan).catch((cause) => {
+      if (mine !== generation) return;
+      pushLog("code", `code-server failed to start: ${cause.message}`);
+      state.value = "exited";
+      state.reason = null;
+      child = null;
+    });
+
+    return status();
+  }
+
+  async function startSequence(mine, plan) {
+    // A SIGTERM'd process does not release its listening socket the instant
+    // stop() returns, and killGroup only escalates to SIGKILL after a grace
+    // period. Spawning into that window is how a restart lands on EADDRINUSE:
+    // the new editor dies immediately and the tab reads `exited` with nothing
+    // to explain it. The dev server already had this guard; this did not.
+    if (!(await waitForPortFree())) {
+      pushLog(
+        "code",
+        `port ${port} is still in use — starting anyway, but code-server may fail to bind`,
+      );
+    }
+    if (mine !== generation) return;
+
     pushLog("code", `starting code-server on ${port} (${appDir})`);
-    child = spawn(plan.command, plan.args, {
+    const spawned = spawnProcess(plan.command, plan.args, {
       cwd: appDir,
       env: plan.env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -222,13 +261,14 @@ export function createCodeServer({
       // terminal per session, and stopping it has to reach all of them.
       detached: true,
     });
+    child = spawned;
 
     // Both pipes must be consumed — an unread one fills at 64KB and the child
     // then blocks in write(2), which presents as an editor that hangs.
-    child.stdout?.on("data", (chunk) => pushLog("code", chunk));
-    child.stderr?.on("data", (chunk) => pushLog("code", chunk));
+    spawned.stdout?.on("data", (chunk) => pushLog("code", chunk));
+    spawned.stderr?.on("data", (chunk) => pushLog("code", chunk));
 
-    child.on("error", (cause) => {
+    spawned.on("error", (cause) => {
       if (mine !== generation) return;
       pushLog("code", `code-server error: ${cause.message}`);
       state.value = "exited";
@@ -236,7 +276,7 @@ export function createCodeServer({
       child = null;
     });
 
-    child.on("close", (code) => {
+    spawned.on("close", (code) => {
       if (mine !== generation) return;
       pushLog("code", `code-server exited code=${code}`);
       state.value = "exited";
@@ -245,7 +285,29 @@ export function createCodeServer({
     });
 
     waitForPort(mine);
-    return status();
+  }
+
+  /**
+   * Resolves true once nothing is accepting on the port, false if it is still
+   * occupied when the budget runs out. A refused connection is the signal —
+   * the same one waitForPort reads, inverted.
+   */
+  function waitForPortFree() {
+    const deadline = Date.now() + portFreeTimeoutMs;
+    return new Promise((resolve) => {
+      const attempt = () => {
+        const probe = netConnect(port, "127.0.0.1");
+        const finish = (free) => {
+          probe.destroy();
+          if (free) return resolve(true);
+          if (Date.now() >= deadline) return resolve(false);
+          setTimeout(attempt, 250).unref();
+        };
+        probe.once("connect", () => finish(false));
+        probe.once("error", () => finish(true));
+      };
+      attempt();
+    });
   }
 
   /**
@@ -253,23 +315,55 @@ export function createCodeServer({
    * banner wording is not a contract, an accepted connection is.
    */
   function waitForPort(mine) {
-    const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+    const deadline = Date.now() + healthTimeoutMs;
     const poll = setInterval(() => {
       if (mine !== generation || state.value !== "starting") {
         clearInterval(poll);
         return;
       }
+
       if (Date.now() > deadline) {
         clearInterval(poll);
-        pushLog("code", `code-server did not accept connections on ${port} in time`);
+        // A TERMINAL state, not a bare `return`. Leaving the machine in
+        // `starting` stranded the whole tab: the card hides Start while
+        // starting, so an editor that ran but never bound could only be
+        // recovered by restarting the container. Killing it first is what
+        // makes the next Start able to claim the port.
+        pushLog(
+          "code",
+          `code-server did not accept connections on ${port} within ${Math.round(healthTimeoutMs / 1000)}s — giving up`,
+        );
+        const stale = child;
+        child = null;
+        // Invalidate BEFORE killing: the kill delivers `close`, whose handler
+        // would otherwise overwrite the reason with a plain `exited` and lose
+        // the one piece of information this branch exists to record.
+        generation += 1;
+        state.value = "exited";
+        state.reason = "timeout";
+        if (stale) killGroup(stale);
         return;
       }
+
+      const started = child;
       const probe = netConnect(port, "127.0.0.1");
       probe.once("connect", () => {
         probe.destroy();
+        if (mine !== generation || state.value !== "starting") {
+          clearInterval(poll);
+          return;
+        }
+        // An accepted connection says "something is listening", not "MY child
+        // is listening". During a restart that something can be the dying
+        // previous instance; on a busy host it can be an unrelated process.
+        // Reporting `running` for a process that has already exited puts an
+        // iframe in front of a port that is about to refuse.
+        if (!started || started.exitCode !== null || started.signalCode !== null) {
+          return; // keep polling; the close handler owns the terminal state
+        }
         clearInterval(poll);
-        if (mine !== generation || state.value !== "starting") return;
         state.value = "running";
+        state.reason = null;
         pushLog("code", `code-server listening on ${port}`);
       });
       probe.once("error", () => probe.destroy());
@@ -277,14 +371,31 @@ export function createCodeServer({
     poll.unref();
   }
 
+  /**
+   * Resolves once the process is genuinely gone (or the grace period expires),
+   * so a caller can safely reuse the port or empty the directory the editor
+   * was opened on. Returning before that is how a restart races EADDRINUSE and
+   * how a repo replace races a still-running editor's writes.
+   */
   function stop() {
     generation += 1;
     const current = child;
     child = null;
     state.value = enabled ? "idle" : "unavailable";
     state.reason = enabled ? null : "disabled";
-    if (current) killGroup(current);
-    return status();
+
+    if (!current) return Promise.resolve(status());
+
+    return new Promise((resolve) => {
+      const done = () => resolve(status());
+      const timer = setTimeout(done, STOP_TIMEOUT_MS);
+      timer.unref();
+      current.once("close", () => {
+        clearTimeout(timer);
+        done();
+      });
+      killGroup(current);
+    });
   }
 
   return { start, stop, status, statusWithPassword };
