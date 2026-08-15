@@ -42,3 +42,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# agent tooling
+# The skill and its lock are shared — they pin what every agent working in this
+# repo reads. `settings.local.json` is the opposite by convention: per-machine
+# state (enabled MCP servers, granted permissions) that would follow whoever
+# committed it onto everyone else's checkout.
+.claude/settings.local.json
