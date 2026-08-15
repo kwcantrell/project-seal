@@ -2,8 +2,8 @@ import "server-only";
 
 import type * as z from "zod";
 
-import { isAgentAllowed } from "@/lib/allowlist";
-import { getOptionalUser } from "@/lib/dal";
+import { isAgentAllowed, warnAgentDenied } from "@/lib/allowlist";
+import { getOptionalUser, type SessionUser } from "@/lib/dal";
 
 /**
  * The shared gate for every route that fronts the sandbox bridge
@@ -57,6 +57,81 @@ export async function guard(request?: Request): Promise<Response | null> {
   }
 
   return null;
+}
+
+/**
+ * `guard`, but it hands back the caller.
+ *
+ * The four chat routes all need the user id after passing the gate — to derive
+ * the session id, to own a chat row, to scope a live turn — and `guard` returns
+ * only a verdict. Copying the three checks into each of them is precisely the
+ * drift this module was extracted to stop, and here it would be drift in an
+ * authorization boundary in front of a `bypassPermissions` agent.
+ *
+ * Same order, same wording, same reasons as `guard` above; the only addition is
+ * `surface`, which names the caller in the denial log so a refused request can
+ * be traced to the endpoint that refused it.
+ */
+export async function guardAgentUser(
+  surface: string,
+  request?: Request,
+): Promise<{ user: SessionUser; error?: never } | { user?: never; error: Response }> {
+  const user = await getOptionalUser();
+  if (!user) {
+    return { error: Response.json({ error: "Not signed in." }, { status: 401 }) };
+  }
+
+  if (!isAgentAllowed(user.id)) {
+    warnAgentDenied(surface, user.id);
+    return {
+      error: Response.json(
+        { error: "This account is not allowed to use the agent." },
+        { status: 403 },
+      ),
+    };
+  }
+
+  if (request) {
+    const originError = checkOrigin(request);
+    if (originError) {
+      return { error: Response.json({ error: originError }, { status: 403 }) };
+    }
+  }
+
+  return { user };
+}
+
+/**
+ * Same-origin only, and same-origin proved by a header the page cannot forge.
+ *
+ * Requiring `application/json` is the second half: it is not a content type a
+ * cross-site `<form>` can produce, so it forces a preflight that a simple
+ * request cannot satisfy. Returns an error message, or null when allowed.
+ */
+function checkOrigin(request: Request): string | null {
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().startsWith("application/json")) {
+    return "Expected application/json.";
+  }
+
+  const origin = request.headers.get("origin");
+
+  // Absent Origin is not a same-origin proof, but browsers omit it on some
+  // same-origin requests. The content-type requirement above already excludes
+  // the cross-site forms that could reach here without one.
+  if (origin === null) return null;
+
+  const host = request.headers.get("host");
+  if (!host) return "Missing Host header.";
+
+  let originHost: string;
+  try {
+    originHost = new URL(origin).host;
+  } catch {
+    return "Invalid Origin header.";
+  }
+
+  return originHost === host ? null : "Cross-origin request rejected.";
 }
 
 /**

@@ -2,18 +2,24 @@
 
 import { useState } from "react";
 
-import type { Block, TurnState } from "@/lib/claude/events";
-import { activeBlock, isMutatingTool } from "@/lib/claude/events";
+import { isMutatingTool } from "@/lib/claude/events";
+import {
+  isNestedPart,
+  type SealMessageMetadata,
+  type SealUIMessage,
+} from "@/lib/claude/ui-message";
 
 /**
- * Renders one assistant turn: text, thinking, and tool calls, in the order the
- * model produced them.
+ * Renders one assistant message: text, thinking, tool calls and failures, in the
+ * order the model produced them.
  *
- * Blocks are keyed on `ordinal`, never on the raw SSE `index`. The CLI's index
- * restarts at zero for each assistant message within a turn, so an index key
- * would make the second message's first block overwrite the first message's —
- * `normalize.ts` exists to hand this component a number that is unique for the
- * whole turn, and using anything else here throws that away.
+ * Parts are keyed on their array index, and that is checked rather than assumed:
+ * `processUIMessageStream` only ever *pushes* onto `message.parts` and mutates
+ * the pushed objects in place — nothing is inserted, reordered or removed — so
+ * an index names the same part for the life of the message. An id-based key is
+ * not on offer either: the accumulated `text` part carries no id at all (only
+ * the chunk that produced it does), and only reasoning, tool and data parts have
+ * one.
  *
  * Text is plain `whitespace-pre-wrap`. Nothing in package.json renders markdown
  * and adding a renderer to a stream of half-finished tokens is its own problem
@@ -23,82 +29,115 @@ import { activeBlock, isMutatingTool } from "@/lib/claude/events";
 
 const RESULT_PREVIEW_CHARS = 2_000;
 
-export function TurnView({ turn }: { turn: TurnState }) {
-  const active = activeBlock(turn);
+type SealPart = SealUIMessage["parts"][number];
+type ToolPart = Extract<SealPart, { type: "dynamic-tool" }>;
+
+export function TurnView({
+  message,
+  isStreaming,
+}: {
+  message: SealUIMessage;
+  /**
+   * Whether this message is the one currently being written. A part keeps
+   * `state: "streaming"` forever if the turn ends without closing it — a stop,
+   * or a server that died mid-block — so the part's own state cannot be the
+   * only thing a blinking caret depends on.
+   */
+  isStreaming: boolean;
+}) {
+  // The token estimate for a reasoning part travels as a separate `data-thinking`
+  // part sharing its id (data parts reconcile by id, so the running count
+  // updates in place instead of appending one part per delta). Collected up
+  // front: the pairing is by id, not by position, and nothing guarantees the
+  // count arrives before the reasoning part it belongs to.
+  const thinkingTokens = new Map<string, number>();
+  for (const part of message.parts) {
+    if (part.type === "data-thinking" && part.id) {
+      thinkingTokens.set(part.id, part.data.tokens);
+    }
+  }
 
   return (
     <div className="space-y-3">
-      {turn.blocks.map((block) => {
+      {message.parts.map((part, index) => {
         const view = (
-          <BlockView block={block} isActive={active?.ordinal === block.ordinal} />
+          <PartView
+            part={part}
+            tokens={
+              part.type === "reasoning" && part.id
+                ? (thinkingTokens.get(part.id) ?? 0)
+                : 0
+            }
+            isStreaming={isStreaming}
+          />
         );
 
         // Work a subagent did, under the Agent call that started it. A rail per
-        // block rather than a grouped wrapper: consecutive nested blocks draw a
+        // part rather than a grouped wrapper: consecutive nested parts draw a
         // continuous line with no grouping logic, and an interleaved one would
         // still be attributed correctly. Without this the hand-off reads as the
         // main agent running twenty tools and then repeating itself.
-        return block.nested ? (
+        return isNestedPart(part) ? (
           <div
-            key={block.ordinal}
+            key={index}
             title="Run by a subagent"
             className="border-l-2 border-line pl-3 opacity-70"
           >
             {view}
           </div>
         ) : (
-          <div key={block.ordinal}>{view}</div>
+          <div key={index}>{view}</div>
         );
       })}
 
-      {turn.status === "streaming" && turn.blocks.length === 0 && (
-        // The CLI takes about a second to boot before the first token. Without
-        // something here the UI looks like the click did nothing.
-        <p className="text-sm text-muted">Starting…</p>
-      )}
-
-      {turn.errors.map((error, index) => (
-        <p
-          key={index}
-          className="rounded-md border border-bad-line bg-bad-soft px-3 py-2 text-sm text-bad"
-        >
-          <span className="font-medium">{error.scope}:</span> {error.message}
-        </p>
-      ))}
-
-      <Footer turn={turn} />
+      <Footer metadata={message.metadata} />
     </div>
   );
 }
 
-function BlockView({ block, isActive }: { block: Block; isActive: boolean }) {
-  switch (block.kind) {
+function PartView({
+  part,
+  tokens,
+  isStreaming,
+}: {
+  part: SealPart;
+  tokens: number;
+  isStreaming: boolean;
+}) {
+  switch (part.type) {
     case "text":
       return (
         <p className="text-sm leading-relaxed whitespace-pre-wrap">
-          {block.text}
-          {isActive && <Caret />}
+          {part.text}
+          {isStreaming && part.state === "streaming" && <Caret />}
         </p>
       );
 
-    case "thinking":
+    case "reasoning":
       return (
         <ThinkingView
-          thinking={block.thinking}
-          tokens={block.tokens}
-          isActive={isActive}
+          thinking={part.text}
+          tokens={tokens}
+          isActive={isStreaming && part.state === "streaming"}
         />
       );
 
-    case "redacted_thinking":
+    case "dynamic-tool":
+      return <ToolView part={part} />;
+
+    case "data-failure":
       return (
-        <p className="text-sm text-faint italic">
-          [redacted thinking]
+        <p className="rounded-md border border-bad-line bg-bad-soft px-3 py-2 text-sm text-bad">
+          <span className="font-medium">{part.data.scope}:</span>{" "}
+          {part.data.message}
         </p>
       );
 
-    case "tool_use":
-      return <ToolView block={block} isActive={isActive} />;
+    // `data-thinking` is drawn by the reasoning part that owns its id, and
+    // `step-start` carries nothing to show. Anything else is a part kind this
+    // app does not produce.
+    default:
+      return null;
   }
 }
 
@@ -109,7 +148,8 @@ function BlockView({ block, isActive }: { block: Block; isActive: boolean }) {
  * the deltas are empty and the aggregated block carries only a signature. What
  * it does send is a running token estimate, so that is what is shown. Rendering
  * an expandable panel that is always empty would imply the content exists and
- * that something here failed to display it.
+ * that something here failed to display it. The text branch below stays for the
+ * model that finally populates it.
  */
 function ThinkingView({
   thinking,
@@ -139,7 +179,7 @@ function ThinkingView({
   return (
     <details
       // `open` is uncontrolled after the first render for a given key, so this
-      // expands while the block streams and collapses once it finishes —
+      // expands while the part streams and collapses once it finishes —
       // without fighting the user if they toggle it themselves.
       open={isActive}
       className="rounded-md border border-line bg-surface px-3 py-2"
@@ -168,34 +208,50 @@ function ThinkingView({
  * hiding it behind a click makes a broken turn look like a quiet one. A user
  * toggle overrides that from then on, in either direction.
  */
-function ToolView({
-  block,
-  isActive,
-}: {
-  block: Extract<Block, { kind: "tool_use" }>;
-  isActive: boolean;
-}) {
+function ToolView({ part }: { part: ToolPart }) {
   const [open, setOpen] = useState<boolean | null>(null);
   const [expanded, setExpanded] = useState(false);
 
-  const result = block.result;
-  const status = result ? (result.isError ? "error" : "ok") : isActive ? "running" : "pending";
+  // `input-streaming` is the model still writing the call, which is the phase
+  // the old protocol called an active block; `input-available` is the tool
+  // executing with no result yet, which it called pending. Same two dots as
+  // before, now named by the SDK rather than derived from which block was last.
+  const status =
+    part.state === "output-available"
+      ? "ok"
+      : part.state === "output-error"
+        ? "error"
+        : part.state === "input-streaming"
+          ? "running"
+          : "pending";
   const isOpen = open ?? status === "error";
+
+  const result =
+    part.state === "output-available"
+      ? { isError: false, content: asText(part.output) }
+      : part.state === "output-error"
+        ? { isError: true, content: part.errorText }
+        : null;
 
   // Full tool access was a deliberate choice; making it invisible would not be.
   // Anything that writes to disk or runs a command is marked so a scroll-back
   // shows at a glance what the agent actually did.
-  const mutating = isMutatingTool(block.name);
+  const mutating = isMutatingTool(part.toolName);
 
   // Ten collapsed rows reading "Bash" are ten rows of nothing. The primary
   // argument — the command, the path — is what makes the row identifiable, so
   // the title bar carries it as a single truncated line.
   //
-  // Before the input parses, that line is the raw partial JSON. Collapsing the
-  // body would otherwise hide the only evidence a long tool call is still
-  // arriving, which is what the ticker below was there for.
+  // While the input streams, the SDK re-parses the accumulated JSON on every
+  // delta, so `input` is a partial object rather than the raw text the CLI sent
+  // (that text lives in the stream's own state and never reaches the part).
+  // Falling back to it keeps the ticker's job: the only evidence a long tool
+  // call is still arriving. An unknown *finished* tool still falls through to no
+  // summary rather than to a dump of whichever key happened to sort first.
+  const streamingInput = part.state === "input-streaming";
   const summary =
-    block.input !== null ? toolSummary(block.input) : block.partialJson.replace(/\s+/g, " ");
+    toolSummary(part.input) ||
+    (streamingInput && part.input !== undefined ? compact(part.input) : "");
 
   return (
     <div
@@ -210,9 +266,7 @@ function ToolView({
         className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-foreground"
       >
         <StatusDot status={status} />
-        <span className="font-mono text-xs font-medium">
-          {block.name ?? "tool"}
-        </span>
+        <span className="font-mono text-xs font-medium">{part.toolName}</span>
         {mutating && (
           <span className="text-xs font-medium tracking-wide text-warn uppercase">
             writes
@@ -227,20 +281,18 @@ function ToolView({
       </button>
 
       <div className={`px-3 pb-2 ${isOpen ? "" : "hidden"}`}>
-        {block.input !== null ? (
-          <pre className="overflow-x-auto rounded bg-sunken p-2 font-mono text-xs whitespace-pre-wrap">
-            {JSON.stringify(block.input, null, 2)}
-          </pre>
-        ) : (
-          // Partial JSON is not parseable, so it is shown raw as it arrives —
-          // a ticker rather than a spinner. It is replaced by the pretty-printed
-          // form the moment the aggregated frame lands.
-          block.partialJson && (
+        {part.input !== undefined &&
+          (streamingInput ? (
+            // Muted while it is still growing, so a half-written call does not
+            // read as a finished one.
             <pre className="overflow-x-auto rounded bg-sunken p-2 font-mono text-xs break-all whitespace-pre-wrap text-muted">
-              {block.partialJson}
+              {compact(part.input)}
             </pre>
-          )
-        )}
+          ) : (
+            <pre className="overflow-x-auto rounded bg-sunken p-2 font-mono text-xs whitespace-pre-wrap">
+              {JSON.stringify(part.input, null, 2)}
+            </pre>
+          ))}
 
         {result && (
           <div className="mt-2">
@@ -307,6 +359,20 @@ function toolSummary(input: unknown): string {
   return "";
 }
 
+/** One line of JSON, for the row that is only ever one truncated line tall. */
+function compact(value: unknown): string {
+  return JSON.stringify(value) ?? "";
+}
+
+/**
+ * A tool result as the panel can print it. Results arrive as text today, but
+ * `output` is `unknown` by contract, and printing `[object Object]` at a reader
+ * who is debugging a tool call would be the wrong kind of honest.
+ */
+function asText(value: unknown): string {
+  return typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? "");
+}
+
 function Chevron({ open }: { open: boolean }) {
   return (
     <span
@@ -339,13 +405,18 @@ function Caret() {
   );
 }
 
-function Footer({ turn }: { turn: TurnState }) {
-  if (turn.status === "streaming") return null;
+/**
+ * Cost and duration, which the server sets as message metadata on the turn's
+ * terminal chunk. Nothing to draw before that lands, which is also what keeps
+ * the footer off a turn that is still streaming.
+ */
+function Footer({ metadata }: { metadata?: SealMessageMetadata }) {
+  if (!metadata || metadata.status === "streaming") return null;
 
   const parts: string[] = [];
-  if (turn.durationMs !== null) parts.push(`${(turn.durationMs / 1000).toFixed(1)}s`);
-  if (turn.costUsd !== null) parts.push(`$${turn.costUsd.toFixed(4)}`);
-  if (turn.status === "aborted") parts.push("stopped");
+  if (metadata.durationMs != null) parts.push(`${(metadata.durationMs / 1000).toFixed(1)}s`);
+  if (metadata.costUsd != null) parts.push(`$${metadata.costUsd.toFixed(4)}`);
+  if (metadata.status === "aborted") parts.push("stopped");
 
   if (parts.length === 0) return null;
 

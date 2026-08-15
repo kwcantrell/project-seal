@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 
 import { ChatPanel } from "@/app/components/chat/chat-panel";
 import { isAgentAllowed, warnAgentDenied } from "@/lib/allowlist";
+import { resolveOrCreateChat } from "@/lib/chat/store";
 import { getCurrentUser } from "@/lib/dal";
 
 export const metadata: Metadata = { title: "Agent" };
@@ -23,6 +24,12 @@ export default async function ChatPage() {
     redirect("/dashboard");
   }
 
+  // After the allowlist check, never before: a refused account should not leave
+  // a chat behind it. The transcript is loaded here rather than fetched by the
+  // panel so a reload paints the conversation with the page, and so `useChat`
+  // has the messages it needs before it asks whether a turn is still running.
+  const chat = await resolveOrCreateChat(user.id);
+
   return (
     <main className="mx-auto flex h-dvh w-full max-w-3xl flex-col px-6 py-10">
       <div className="flex items-baseline justify-between gap-4">
@@ -40,7 +47,7 @@ export default async function ChatPage() {
         a shell.
       </p>
 
-      <ChatPanel />
+      <ChatPanel chat={chat} />
     </main>
   );
 }

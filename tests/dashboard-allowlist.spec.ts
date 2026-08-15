@@ -42,9 +42,42 @@ vi.mock("next/navigation", () => ({ redirect }));
 // valid and leaves `href` and the children exactly where the walkers look.
 vi.mock("next/link", () => ({ default: "a" }));
 
+// `@ai-sdk/react` needs `createContext` for the same reason and hits the same
+// wall. These pages only mount the chat panel — nothing here streams a turn —
+// so the hook is stubbed with its documented return shape rather than the
+// package being made resolvable, which would mean giving up the `react-server`
+// condition that makes every `server-only` module in `lib/` importable at all.
+vi.mock("@ai-sdk/react", () => ({
+  useChat: () => ({
+    id: "test-chat",
+    messages: [],
+    status: "ready",
+    error: undefined,
+    sendMessage: vi.fn(),
+    regenerate: vi.fn(),
+    stop: vi.fn(),
+    clearError: vi.fn(),
+    resumeStream: vi.fn(),
+    addToolOutput: vi.fn(),
+    setMessages: vi.fn(),
+  }),
+}));
+
 // The logout action pulls in the Supabase client, which validates the public
 // Supabase variables at import and throws without them. Nothing here signs out.
 vi.mock("@/app/actions/auth", () => ({ logout: vi.fn() }));
+
+// The chat store reaches the same client the same way, and these pages now load
+// a chat before rendering the panel. Stubbed rather than given fake Supabase
+// variables, because what is being asserted here is who may *see* each page —
+// a test that also opened a socket to a bogus URL would be slower and no more
+// convincing.
+vi.mock("@/lib/chat/store", () => ({
+  resolveOrCreateChat: vi.fn(async () => ({
+    id: "00000000-0000-4000-8000-000000000000",
+    messages: [],
+  })),
+}));
 
 // Matches CHAT_ALLOWED_USER_IDS in vitest.config.mts.
 const ALLOWED = "11111111-1111-4111-8111-111111111111";

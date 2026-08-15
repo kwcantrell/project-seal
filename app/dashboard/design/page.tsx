@@ -6,6 +6,7 @@ import { ChatPanel } from "@/app/components/chat/chat-panel";
 import { PreviewPane } from "@/app/components/design/preview-pane";
 import { DesignShell } from "@/app/components/design/shell";
 import { isAgentAllowed, warnAgentDenied } from "@/lib/allowlist";
+import { resolveOrCreateChat } from "@/lib/chat/store";
 import { getCurrentUser } from "@/lib/dal";
 
 export const metadata: Metadata = { title: "Design" };
@@ -34,6 +35,11 @@ export default async function DesignPage() {
     redirect("/dashboard");
   }
 
+  // After the allowlist check, never before: a refused account should not leave
+  // a chat behind it. Both surfaces resolve the same user's chat, so a
+  // conversation started here is the one /dashboard/chat reattaches to.
+  const chat = await resolveOrCreateChat(user.id);
+
   return (
     <DesignShell
       chat={
@@ -59,6 +65,7 @@ export default async function DesignPage() {
               about to send, so it sits with the box you send it from rather
               than three inches above the transcript. */}
           <ChatPanel
+            chat={chat}
             debugAgent
             note="The agent works in the Next.js app in the working copy, with full tool permissions."
           />

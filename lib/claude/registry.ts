@@ -1,5 +1,7 @@
 import "server-only";
 
+import type { LiveTurn } from "@/lib/claude/live-turn";
+
 /**
  * Tracks the one turn that may be running, and guarantees it dies with the
  * server.
@@ -20,9 +22,21 @@ import "server-only";
  * Per-worker, and gone on restart. That is a real limitation: after a restart a
  * client's `--resume` refers to a transcript the server no longer knows about.
  * The database-backed upgrade replaces this.
+ *
+ * Since turns stopped dying with their request, this file also answers *where
+ * is the running turn* — see `attachLive` and `currentLiveTurn`. That belongs
+ * here rather than in a second global: the mutex and the reaper already exist,
+ * both already survive HMR under this Symbol, and a turn discoverable from a
+ * place the reaper cannot see is a turn that outlives the server.
  */
 
-type LiveTurn = {
+/**
+ * The mutex holder. Named for what it is now that `LiveTurn` means the running
+ * turn itself (`live-turn.ts`) — this is bookkeeping about a claim, and the two
+ * have different lifetimes: the claim ends at `release()`, the turn object stays
+ * reachable afterwards.
+ */
+type SlotRecord = {
   turnId: string;
   userId: string;
   startedAt: number;
@@ -31,7 +45,24 @@ type LiveTurn = {
 };
 
 type RegistryState = {
-  current: LiveTurn | null;
+  current: SlotRecord | null;
+  /**
+   * The newest detached turn, running or just finished.
+   *
+   * Not a second mutex, and deliberately not cleared by `release()`. A reload
+   * that lands in the moment between `turn_end` and the store write would
+   * otherwise find neither a live turn nor a saved message and show an empty
+   * conversation; keeping the object until the next turn supersedes it makes
+   * that window unobservable. The cost is one turn's replay buffer held until
+   * then, which `MAX_BUFFERED_CHUNKS` bounds.
+   *
+   * **Reachable is not resumable.** This field stays set long after the window
+   * above has closed, and a turn that answered a reconnect on that basis would
+   * replay a finished answer on every page load — `useChat({ resume: true })`
+   * reconnects on mount, unconditionally. `LiveTurn.settled()` is where the
+   * window actually ends, and `getLiveTurn` is what consults it.
+   */
+  live: LiveTurn | null;
   reaperInstalled: boolean;
 };
 
@@ -54,7 +85,7 @@ function state(): RegistryState {
   const existing = globalRegistry[REGISTRY_KEY];
   if (existing) return existing;
 
-  const created: RegistryState = { current: null, reaperInstalled: false };
+  const created: RegistryState = { current: null, live: null, reaperInstalled: false };
   globalRegistry[REGISTRY_KEY] = created;
   return created;
 }
@@ -63,6 +94,11 @@ export type Slot = {
   turnId: string;
   /** Hands the registry a way to kill this turn's process group. */
   attach(kill: () => void): void;
+  /**
+   * Publishes the detached turn this slot is driving, so a reconnecting request
+   * can find it by chat and user. See `startLiveTurn`.
+   */
+  attachLive(turn: LiveTurn): void;
   /** Idempotent — the caller's `finally` may run more than once in dev. */
   release(): void;
 };
@@ -92,17 +128,26 @@ export function acquireSlot(turnId: string, userId: string): Slot | null {
         (Date.now() - held.startedAt) / 60_000,
       )} minutes (turn ${held.turnId}, user ${held.userId})`,
     );
-    // It may still have a live process behind it in the sandbox.
+    // It may still have a live process behind it in the sandbox. Both handles,
+    // because they cover different moments: the record's is the abort `runTurn`
+    // attached once it had a socket, the turn's also refuses to open one if the
+    // stranded turn somehow never got that far. Separately guarded, because the
+    // one that throws must not be able to skip the other.
     try {
       held.kill?.();
     } catch (cause) {
       console.error("[chat] failed to kill a stranded turn:", cause);
     }
+    try {
+      registry.live?.kill();
+    } catch (cause) {
+      console.error("[chat] failed to stop a stranded turn:", cause);
+    }
     registry.current = null;
   }
 
-  const live: LiveTurn = { turnId, userId, startedAt: Date.now(), kill: null };
-  registry.current = live;
+  const record: SlotRecord = { turnId, userId, startedAt: Date.now(), kill: null };
+  registry.current = record;
 
   installReaper();
 
@@ -111,21 +156,42 @@ export function acquireSlot(turnId: string, userId: string): Slot | null {
   return {
     turnId,
     attach(kill) {
-      live.kill = kill;
+      record.kill = kill;
+    },
+    attachLive(turn) {
+      // Same identity check as `release`, for the same reason from the other
+      // direction: a turn that lost its slot to the stale reclaim must not
+      // advertise itself as the live one over the turn that took it.
+      if (state().current === record) state().live = turn;
     },
     release() {
       if (released) return;
       released = true;
       // Compare identity before clearing: a stale `finally` from a previous
       // turn must not release the slot a newer turn now holds.
-      if (state().current === live) state().current = null;
+      if (state().current === record) state().current = null;
     },
   };
 }
 
 export function currentTurn(): { turnId: string; userId: string; startedAt: number } | null {
-  const live = state().current;
-  return live && { turnId: live.turnId, userId: live.userId, startedAt: live.startedAt };
+  const record = state().current;
+  return record && {
+    turnId: record.turnId,
+    userId: record.userId,
+    startedAt: record.startedAt,
+  };
+}
+
+/**
+ * The newest detached turn, or null before the first one.
+ *
+ * Returns it whether or not it is still running, and whether or not it has been
+ * stored; ownership and liveness are the caller's to judge, and `getLiveTurn` is
+ * where that judgement lives.
+ */
+export function currentLiveTurn(): LiveTurn | null {
+  return state().live;
 }
 
 /**
@@ -142,13 +208,25 @@ function installReaper(): void {
   registry.reaperInstalled = true;
 
   const reap = () => {
-    const live = state().current;
-    if (!live) return;
+    const held = state().current;
+    const live = state().live;
+    if (!held && !live) return;
     state().current = null;
+    state().live = null;
     try {
-      live.kill?.();
+      held?.kill?.();
     } catch (cause) {
       console.error("[chat] reaper failed:", cause);
+    }
+    try {
+      // `LiveTurn.kill` is synchronous for exactly this caller: it aborts the
+      // controller and returns, leaving the turn to end through its own
+      // `finally`. Whether that `finally` ever gets a tick is irrelevant here —
+      // the socket to the bridge is already closed by then, and closing it is
+      // what kills the process group.
+      live?.kill();
+    } catch (cause) {
+      console.error("[chat] reaper failed to stop the live turn:", cause);
     }
   };
 
